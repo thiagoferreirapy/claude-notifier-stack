@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0a0a0a" />
+    <title>Claude Notifier</title>
+    <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+    <main>
+        <header>
+            <h1>Claude Notifier</h1>
+            <p class="tagline">Avisa quando o Claude termina de responder no seu computador.</p>
+        </header>
+
+        <!-- Tela: LOGIN -->
+        <div id="screenLogin" class="screen">
+            <section class="card">
+                <h2>Entrar</h2>
+                <label>
+                    <span>Email</span>
+                    <input id="loginEmail" type="email" autocomplete="email" autocapitalize="off" autocorrect="off" spellcheck="false" />
+                </label>
+                <label>
+                    <span>Senha</span>
+                    <input id="loginSenha" type="password" autocomplete="current-password" />
+                </label>
+                <p id="loginError" class="form-error" hidden></p>
+                <div class="actions">
+                    <button id="loginBtn" class="primary">Entrar</button>
+                </div>
+                <p class="form-link">
+                    Não tem conta? <a href="#" id="goToRegister">Cadastre-se</a>
+                </p>
+            </section>
+        </div>
+
+        <!-- Tela: CADASTRO -->
+        <div id="screenRegister" class="screen" hidden>
+            <section class="card">
+                <h2>Cadastro</h2>
+                <label>
+                    <span>Nome</span>
+                    <input id="regNome" type="text" autocomplete="given-name" />
+                </label>
+                <label>
+                    <span>Sobrenome</span>
+                    <input id="regSobrenome" type="text" autocomplete="family-name" />
+                </label>
+                <label>
+                    <span>Email</span>
+                    <input id="regEmail" type="email" autocomplete="email" autocapitalize="off" autocorrect="off" spellcheck="false" />
+                </label>
+                <label>
+                    <span>Senha</span>
+                    <input id="regSenha" type="password" autocomplete="new-password" />
+                </label>
+                <label>
+                    <span>Confirmar senha</span>
+                    <input id="regConfirmar" type="password" autocomplete="new-password" />
+                </label>
+                <p id="registerError" class="form-error" hidden></p>
+                <div class="actions">
+                    <button id="registerBtn" class="primary">Cadastrar</button>
+                </div>
+                <p class="form-link">
+                    Já tem conta? <a href="#" id="goToLogin">Entrar</a>
+                </p>
+            </section>
+        </div>
+
+        <!-- Tela: PRINCIPAL (logado) -->
+        <div id="screenMain" class="screen" hidden>
+            <section class="card">
+                <div class="user-row">
+                    <div>
+                        <div class="user-name" id="userName">—</div>
+                        <div class="user-email" id="userEmail">—</div>
+                    </div>
+                    <button id="logoutBtn" class="ghost">Sair</button>
+                </div>
+            </section>
+
+            <section class="card">
+                <h2>Status</h2>
+                <div class="status-row">
+                    <span class="dot" id="statusDot"></span>
+                    <span id="statusText">Conectando…</span>
+                </div>
+                <div id="lastEvent" class="last-event"></div>
+            </section>
+
+            <section class="card">
+                <h2>Eventos recentes</h2>
+                <ul id="eventList" class="event-list">
+                    <li class="empty">Nada por aqui ainda…</li>
+                </ul>
+            </section>
+        </div>
+    </main>
+
+    <script src="/config.js"></script>
+    <script src="app.js" type="module"></script>
+</body>
+</html>

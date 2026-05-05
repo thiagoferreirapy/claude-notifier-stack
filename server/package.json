@@ -1,0 +1,16 @@
+{
+  "name": "claude-notifier-server",
+  "version": "0.1.0",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node --env-file=.env --experimental-sqlite server.js",
+    "dev": "node --env-file=.env --experimental-sqlite --watch server.js"
+  },
+  "dependencies": {
+    "bcrypt": "^5.1.1",
+    "express": "^4.19.2",
+    "firebase-admin": "^12.5.0",
+    "jsonwebtoken": "^9.0.2"
+  }
+}

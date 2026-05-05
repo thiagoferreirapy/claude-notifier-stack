@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Claude Notifier</string>
+    <string name="title_activity_main">Claude Notifier</string>
+    <string name="package_name">br.com.claudenotifier.app</string>
+    <string name="custom_url_scheme">br.com.claudenotifier.app</string>
+</resources>
