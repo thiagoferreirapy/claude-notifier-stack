@@ -104,7 +104,7 @@ function logEvent(event) {
     if (empty) empty.remove();
 
     const isWaiting = event.type === 'claude-waiting';
-    const isPermission = event.type === 'claude-permission-request';
+    const isPermission = event.type === 'claude-permission-request' || event.type === 'claude-asking';
 
     const li = document.createElement('li');
     li.className = 'event'
@@ -119,6 +119,8 @@ function logEvent(event) {
     if (isPermission) {
         const toolName = event.toolName || '?';
         const toolPreview = event.toolPreview || '';
+        const decisionId = event.id || null;
+        const canDecide = !!decisionId; // só PreToolUse (claude-asking) tem id; legacy claude-permission-request não
         li.innerHTML = `
             <div class="event-head">
                 <time>${time}</time>
@@ -127,17 +129,41 @@ function logEvent(event) {
             </div>
             <div class="event-preview"><strong>${escapeHtml(toolName)}</strong>${toolPreview ? ': ' + escapeHtml(toolPreview) : ''}</div>
             <div class="permission-actions">
-                <button type="button" class="perm-btn perm-yes" data-action="yes">Yes</button>
-                <button type="button" class="perm-btn perm-yes-all" data-action="yes_all">Yes, allow for all projects</button>
-                <button type="button" class="perm-btn perm-no" data-action="no">No</button>
+                <button type="button" class="perm-btn perm-yes" data-action="approve"${canDecide ? '' : ' disabled'}>Yes</button>
+                <button type="button" class="perm-btn perm-no" data-action="deny"${canDecide ? '' : ' disabled'}>No</button>
             </div>
+            <div class="permission-status" hidden></div>
         `;
+        const statusEl = li.querySelector('.permission-status');
         li.querySelectorAll('.perm-btn').forEach((btn) => {
-            btn.addEventListener('click', () => {
+            btn.addEventListener('click', async () => {
                 const action = btn.getAttribute('data-action');
-                console.log('[PERM] tap:', action, 'tool:', toolName, 'preview:', toolPreview);
+                if (!decisionId) return;
                 li.querySelectorAll('.perm-btn').forEach(b => b.disabled = true);
                 btn.classList.add('perm-btn-selected');
+                statusEl.hidden = false;
+                statusEl.textContent = 'Enviando…';
+                try {
+                    const jwt = await getPref(TOKEN_KEY);
+                    const decision = action === 'deny' ? 'deny' : 'approve';
+                    const { ok, data } = await api('/decide', {
+                        method: 'POST',
+                        jwt,
+                        body: { id: decisionId, decision }
+                    });
+                    if (!ok || !data.ok) {
+                        statusEl.textContent = `Falha: ${data.error || 'erro'}`;
+                        li.querySelectorAll('.perm-btn').forEach(b => b.disabled = false);
+                        btn.classList.remove('perm-btn-selected');
+                        return;
+                    }
+                    statusEl.textContent = decision === 'approve' ? 'Aprovado ✓' : 'Negado ✗';
+                } catch (err) {
+                    console.error('[DECIDE] erro:', err);
+                    statusEl.textContent = 'Falha de rede';
+                    li.querySelectorAll('.perm-btn').forEach(b => b.disabled = false);
+                    btn.classList.remove('perm-btn-selected');
+                }
             });
         });
     } else {
@@ -400,9 +426,10 @@ function eventFromPushData(data) {
             message: data.message || ''
         };
     }
-    if (data.type === 'claude-permission-request') {
+    if (data.type === 'claude-permission-request' || data.type === 'claude-asking') {
         return {
-            type: 'claude-permission-request',
+            type: data.type,
+            id: data.id || null,
             cwd: data.cwd || null,
             toolName: data.toolName || '',
             toolPreview: data.toolPreview || '',
@@ -421,7 +448,7 @@ function showBrowserNotification(event) {
     if (!('Notification' in window) || Notification.permission !== 'granted') return;
     const cwd = event.cwd ? event.cwd.split(/[\\/]/).pop() : null;
     const isWaiting = event.type === 'claude-waiting';
-    const isPermission = event.type === 'claude-permission-request';
+    const isPermission = event.type === 'claude-permission-request' || event.type === 'claude-asking';
     let title;
     let body;
     if (isPermission) {
@@ -453,7 +480,8 @@ function connectSSE() {
     eventSource.onmessage = (msg) => {
         try {
             const event = JSON.parse(msg.data);
-            if (event.type === 'claude-stopped' || event.type === 'claude-waiting' || event.type === 'claude-permission-request') {
+            if (event.type === 'claude-stopped' || event.type === 'claude-waiting'
+                || event.type === 'claude-permission-request' || event.type === 'claude-asking') {
                 showBrowserNotification(event);
                 logEvent(event);
             }

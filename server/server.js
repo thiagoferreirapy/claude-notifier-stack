@@ -16,6 +16,7 @@
 
 const express = require('express');
 const path = require('path');
+const crypto = require('crypto');
 const admin = require('firebase-admin');
 
 const { listFcmTokens, removeBadFcmToken, updateUserFcm } = require('./db');
@@ -25,6 +26,17 @@ const PORT = process.env.PORT || 3000;
 const HOOK_TOKEN = process.env.HOOK_TOKEN || 'troca-este-do-hook';
 const APP_TOKEN = process.env.APP_TOKEN || 'troca-este-do-app';
 const FRONT_DIR = path.resolve(__dirname, '..', 'front');
+
+// PreToolUse: segura a resposta HTTP do hook até o app decidir.
+// Map<id, { res, timer, toolName, toolInput, cwd, receivedAt }>
+const pendingDecisions = new Map();
+const DECISION_TIMEOUT_MS = 55_000;
+
+// Tools que não precisam aprovação remota — respondemos {} pro hook (defer pro Claude),
+// que vai aplicar as regras locais (allowlist) e seguir sem pingar o celular.
+const SAFE_TOOLS = new Set([
+    'Read', 'Glob', 'Grep', 'LS', 'NotebookRead', 'WebFetch', 'WebSearch', 'TodoWrite'
+]);
 
 // ---------- Firebase Admin ----------
 
@@ -146,6 +158,154 @@ app.get('/events', requireToken(APP_TOKEN, 'APP_TOKEN'), (req, res) => {
         clients.delete(client);
         console.log(`[SSE] desconectado (total: ${clients.size})`);
     });
+});
+
+// ---------- PreToolUse hook: segura a conexão até o app decidir ----------
+// O Claude Code respeita a resposta JSON desse hook e pula o prompt local
+// se a gente devolver { hookSpecificOutput: { permissionDecision: "allow"|"deny" } }.
+
+app.post('/claude-pretool', requireToken(HOOK_TOKEN, 'HOOK_TOKEN'), async (req, res) => {
+    const payload = req.body || {};
+    const eventName = payload.hook_event_name || 'PreToolUse';
+    const toolName = typeof payload.tool_name === 'string' ? payload.tool_name : null;
+    const toolInput = payload.tool_input && typeof payload.tool_input === 'object' ? payload.tool_input : null;
+    const toolPreview = toolInput
+        ? (toolInput.command || toolInput.file_path || toolInput.path || toolInput.url || toolInput.pattern || '')
+        : '';
+    const cwd = payload.cwd || null;
+
+    // Read-only / sempre seguro: responde {} (defer pro Claude) sem pingar o app.
+    if (toolName && SAFE_TOOLS.has(toolName)) {
+        return res.json({});
+    }
+
+    const id = crypto.randomBytes(8).toString('hex');
+    const receivedAt = new Date().toISOString();
+
+    console.log('\n[PRETOOL] ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
+    console.log(`[PRETOOL] ${receivedAt} (${eventName}) id=${id}`);
+    console.log(`[PRETOOL] cwd:    ${cwd || '(não informado)'}`);
+    console.log(`[PRETOOL] tool:   ${toolName || '(?)'}`);
+    console.log(`[PRETOOL] input:  ${toolPreview || '(?)'}`);
+
+    const event = {
+        type: 'claude-asking',
+        id,
+        toolName,
+        toolInput,
+        toolPreview,
+        cwd,
+        receivedAt
+    };
+
+    // SSE broadcast (browser/debug)
+    const data = `data: ${JSON.stringify(event)}\n\n`;
+    let sseDelivered = 0;
+    for (const client of clients) {
+        try { client.res.write(data); sseDelivered++; }
+        catch { clients.delete(client); }
+    }
+    console.log(`[PRETOOL] SSE: ${sseDelivered}/${clients.size} clients`);
+
+    // FCM push
+    if (firebaseReady) {
+        const rows = listFcmTokens();
+        if (rows.length > 0) {
+            const cwdShort = cwd ? cwd.split(/[\\/]/).pop() : null;
+            const toolPreviewShort = toolPreview && toolPreview.length > 120
+                ? toolPreview.slice(0, 119) + '…'
+                : toolPreview;
+            const title = cwdShort
+                ? `🔒 Claude pede permissão — ${cwdShort}`
+                : '🔒 Claude pede permissão';
+            const body = toolName
+                ? (toolPreviewShort ? `${toolName}: ${toolPreviewShort}` : toolName)
+                : 'Aguardando autorização';
+            const fcmData = {
+                type: 'claude-asking',
+                id,
+                cwd: cwd || '',
+                toolName: toolName || '',
+                toolPreview: toolPreviewShort || '',
+                receivedAt
+            };
+            const tokens = rows.map(r => r.fcm_token);
+            const message = {
+                tokens,
+                notification: { title, body },
+                data: fcmData,
+                android: { priority: 'high' }
+            };
+            try {
+                const response = await admin.messaging().sendEachForMulticast(message);
+                response.responses.forEach((r, idx) => {
+                    if (!r.success) {
+                        const code = r.error?.code;
+                        if (code === 'messaging/registration-token-not-registered' ||
+                            code === 'messaging/invalid-registration-token') {
+                            removeBadFcmToken(tokens[idx]);
+                            console.log(`[FCM] removido token inválido (${code})`);
+                        }
+                    }
+                });
+                console.log(`[PRETOOL] FCM: ${response.successCount}/${rows.length}`);
+            } catch (err) {
+                console.error('[PRETOOL] FCM erro:', err.message);
+            }
+        }
+    }
+
+    // Timer de fallback: se ninguém decidir, resp vazia → Claude usa fluxo padrão
+    const timer = setTimeout(() => {
+        if (pendingDecisions.has(id)) {
+            console.log(`[PRETOOL] timeout id=${id} — devolvendo {} (fallback pro Claude)`);
+            pendingDecisions.delete(id);
+            try { res.json({}); } catch { /* já fechou */ }
+        }
+    }, DECISION_TIMEOUT_MS);
+
+    pendingDecisions.set(id, { res, timer, toolName, toolInput, cwd, receivedAt });
+    console.log(`[PRETOOL] aguardando decisão (timeout ${DECISION_TIMEOUT_MS / 1000}s)`);
+    console.log('[PRETOOL] ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n');
+
+    // res.json() acontece no /decide ou no timeout
+});
+
+// ---------- App decide a permissão ----------
+
+app.post('/decide', auth.requireAuth, (req, res) => {
+    const { id, decision, reason } = req.body || {};
+    if (!id || typeof id !== 'string') {
+        return res.status(400).json({ error: 'id obrigatório' });
+    }
+    if (!['approve', 'deny'].includes(decision)) {
+        return res.status(400).json({ error: 'decision precisa ser approve ou deny' });
+    }
+    const pending = pendingDecisions.get(id);
+    if (!pending) {
+        return res.status(404).json({ error: 'decisão expirada ou inexistente' });
+    }
+    clearTimeout(pending.timer);
+    pendingDecisions.delete(id);
+
+    const hookResponse = {
+        hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: decision === 'approve' ? 'allow' : 'deny',
+            permissionDecisionReason: reason || (decision === 'approve'
+                ? 'Aprovado pelo usuário via app'
+                : 'Negado pelo usuário via app')
+        }
+    };
+
+    try {
+        pending.res.json(hookResponse);
+        console.log(`[DECIDE] id=${id} → ${decision} (user: ${req.user.email}, tool: ${pending.toolName || '?'})`);
+    } catch (err) {
+        console.error('[DECIDE] erro ao responder hook pendente:', err.message);
+        return res.status(500).json({ error: 'falha ao responder o hook' });
+    }
+    res.json({ ok: true, decision });
 });
 
 // ---------- Hook do Claude Code ----------
@@ -341,6 +501,7 @@ app.get('/health', (req, res) => {
         ok: true,
         sseClients: clients.size,
         fcmRegistered: listFcmTokens().length,
+        pendingDecisions: pendingDecisions.size,
         firebaseReady,
         uptime: process.uptime()
     });
@@ -363,7 +524,9 @@ app.use(express.static(FRONT_DIR, { extensions: ['html'] }));
 app.listen(PORT, () => {
     console.log(`Claude Notifier server :${PORT}`);
     console.log(`  POST /auth/register | /auth/login | /auth/update-fcm-token`);
-    console.log(`  POST /claude-stopped?token=...   (do hook)`);
+    console.log(`  POST /claude-stopped?token=...   (Stop hook)`);
+    console.log(`  POST /claude-pretool?token=...   (PreToolUse hook — segura conexão)`);
+    console.log(`  POST /decide                     (Bearer JWT, app responde permissão)`);
     console.log(`  GET  /events?token=...           (SSE, debug browser)`);
     console.log(`  GET  /                           (front: ${FRONT_DIR})`);
 });
