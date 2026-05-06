@@ -1,0 +1,79 @@
+{
+  "name": "claude-notifier-vscode",
+  "displayName": "Claude Notifier",
+  "description": "Liga/desliga os hooks do Claude Notifier no settings.json com 1 clique.",
+  "version": "0.2.0",
+  "publisher": "claudenotifier",
+  "private": true,
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "claudeNotifier.toggle",
+        "title": "Claude Notifier: Toggle"
+      },
+      {
+        "command": "claudeNotifier.enable",
+        "title": "Claude Notifier: Enable"
+      },
+      {
+        "command": "claudeNotifier.disable",
+        "title": "Claude Notifier: Disable"
+      },
+      {
+        "command": "claudeNotifier.login",
+        "title": "Claude Notifier: Login"
+      },
+      {
+        "command": "claudeNotifier.logout",
+        "title": "Claude Notifier: Logout"
+      },
+      {
+        "command": "claudeNotifier.rotateToken",
+        "title": "Claude Notifier: Rotate Hook Token"
+      },
+      {
+        "command": "claudeNotifier.setServerUrl",
+        "title": "Claude Notifier: Set Server URL"
+      }
+    ],
+    "configuration": {
+      "title": "Claude Notifier",
+      "properties": {
+        "claudeNotifier.serverUrl": {
+          "type": "string",
+          "default": "",
+          "description": "URL pública do servidor (ex: https://abc.ngrok-free.app)."
+        },
+        "claudeNotifier.stopTimeout": {
+          "type": "number",
+          "default": 5,
+          "description": "Timeout em segundos do hook Stop."
+        },
+        "claudeNotifier.preToolTimeout": {
+          "type": "number",
+          "default": 60,
+          "description": "Timeout em segundos do hook PreToolUse (segura a CLI esperando o app)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -w -p ."
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.80.0",
+    "typescript": "^5.4.0"
+  }
+}

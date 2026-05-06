@@ -78,7 +78,10 @@
                         <div class="user-name" id="userName">—</div>
                         <div class="user-email" id="userEmail">—</div>
                     </div>
-                    <button id="logoutBtn" class="ghost">Sair</button>
+                    <div style="display:flex;gap:8px;">
+                        <button id="configBtn" class="ghost">Config</button>
+                        <button id="logoutBtn" class="ghost">Sair</button>
+                    </div>
                 </div>
             </section>
 
@@ -100,7 +103,63 @@
         </div>
     </main>
 
-    <script src="/config.js"></script>
+        <!-- Tela: CONFIGURAÇÕES -->
+        <div id="screenConfig" class="screen" hidden>
+            <section class="card">
+                <div class="config-header">
+                    <button id="configBackBtn" class="ghost">← Voltar</button>
+                    <span class="config-title">Configurações</span>
+                </div>
+            </section>
+
+            <section class="card">
+                <h2>Perfil</h2>
+                <label>
+                    <span>Nome</span>
+                    <input id="cfgNome" type="text" autocomplete="given-name" />
+                </label>
+                <label>
+                    <span>Sobrenome</span>
+                    <input id="cfgSobrenome" type="text" autocomplete="family-name" />
+                </label>
+                <p id="profileError" class="form-error" hidden></p>
+                <p id="profileSuccess" class="form-success" hidden></p>
+                <div class="actions">
+                    <button id="saveProfileBtn" class="primary">Salvar</button>
+                </div>
+            </section>
+
+            <section class="card">
+                <h2>Alterar senha</h2>
+                <label>
+                    <span>Senha atual</span>
+                    <input id="cfgSenhaAtual" type="password" autocomplete="current-password" />
+                </label>
+                <label>
+                    <span>Nova senha</span>
+                    <input id="cfgNovaSenha" type="password" autocomplete="new-password" />
+                </label>
+                <label>
+                    <span>Confirmar nova senha</span>
+                    <input id="cfgConfirmarSenha" type="password" autocomplete="new-password" />
+                </label>
+                <p id="senhaError" class="form-error" hidden></p>
+                <p id="senhaSuccess" class="form-success" hidden></p>
+                <div class="actions">
+                    <button id="saveSenhaBtn" class="primary">Alterar senha</button>
+                </div>
+            </section>
+
+            <section class="card">
+                <h2>Aparência</h2>
+                <div class="theme-row">
+                    <span>Tema</span>
+                    <button id="themeToggleBtn" class="theme-toggle">Escuro</button>
+                </div>
+            </section>
+        </div>
+    </main>
+
     <script src="app.js" type="module"></script>
 </body>
 </html>

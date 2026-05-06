@@ -22,13 +22,13 @@ const isNative =
 const platform =
     typeof Capacitor.getPlatform === 'function' ? Capacitor.getPlatform() : 'web';
 
-const config = window.__CLAUDE_CONFIG__ || {};
 const SERVER_URL = window.location.origin;
-const APP_TOKEN = config.appToken;
 
 const TOKEN_KEY = 'auth_jwt';
+const REFRESH_KEY = 'auth_refresh';
 const USER_KEY = 'auth_user';
 const SERVER_URL_KEY = 'server_url';
+const THEME_KEY = 'app_theme';
 
 let eventSource = null;
 let pushListenersRegistered = false;
@@ -80,7 +80,125 @@ function clearError(elId) {
     if (el) el.hidden = true;
 }
 
-async function api(path, { method = 'GET', body, jwt } = {}) {
+function showSuccess(elId, msg) {
+    const el = $(elId);
+    if (!el) return;
+    el.textContent = msg;
+    el.hidden = false;
+}
+
+function clearSuccess(elId) {
+    const el = $(elId);
+    if (el) el.hidden = true;
+}
+
+// ---------- Theme ----------
+
+async function applyTheme(theme) {
+    document.documentElement.setAttribute('data-theme', theme);
+    const btn = $('themeToggleBtn');
+    if (btn) btn.textContent = theme === 'light' ? 'Claro' : 'Escuro';
+    await setPref(THEME_KEY, theme);
+}
+
+async function loadTheme() {
+    const saved = await getPref(THEME_KEY);
+    await applyTheme(saved === 'light' ? 'light' : 'dark');
+}
+
+async function toggleTheme() {
+    const current = document.documentElement.getAttribute('data-theme') || 'dark';
+    await applyTheme(current === 'dark' ? 'light' : 'dark');
+}
+
+// ---------- Config screen ----------
+
+async function openConfig() {
+    const userJson = await getPref(USER_KEY);
+    if (userJson) {
+        try {
+            const user = JSON.parse(userJson);
+            const nomeEl = $('cfgNome');
+            const sobrenomeEl = $('cfgSobrenome');
+            if (nomeEl) nomeEl.value = user.nome || '';
+            if (sobrenomeEl) sobrenomeEl.value = user.sobrenome || '';
+        } catch { /* ignore */ }
+    }
+    ['cfgSenhaAtual', 'cfgNovaSenha', 'cfgConfirmarSenha'].forEach((id) => {
+        const el = $(id);
+        if (el) el.value = '';
+    });
+    ['profileError', 'profileSuccess', 'senhaError', 'senhaSuccess'].forEach(clearError);
+    ['profileError', 'profileSuccess', 'senhaError', 'senhaSuccess'].forEach(clearSuccess);
+    showScreen('Config');
+}
+
+async function doSaveProfile() {
+    clearError('profileError');
+    clearSuccess('profileSuccess');
+    const nome = $('cfgNome').value.trim();
+    const sobrenome = $('cfgSobrenome').value.trim();
+    if (!nome) { showError('profileError', 'nome obrigatório'); return; }
+    $('saveProfileBtn').disabled = true;
+    try {
+        const { ok, data } = await api('/auth/profile', {
+            method: 'PUT',
+            body: { nome, sobrenome }
+        });
+        if (!ok || !data.ok) { showError('profileError', data.error || 'erro ao salvar'); return; }
+        const stored = await getPref(USER_KEY);
+        if (stored) {
+            try {
+                const user = { ...JSON.parse(stored), nome: data.user.nome, sobrenome: data.user.sobrenome };
+                await setPref(USER_KEY, JSON.stringify(user));
+                $('userName').textContent = `${user.nome} ${user.sobrenome}`;
+            } catch { /* ignore */ }
+        }
+        showSuccess('profileSuccess', 'Perfil salvo!');
+    } catch (err) {
+        showError('profileError', 'falha de rede');
+    } finally {
+        $('saveProfileBtn').disabled = false;
+    }
+}
+
+async function doChangePassword() {
+    clearError('senhaError');
+    clearSuccess('senhaSuccess');
+    const senha_atual = $('cfgSenhaAtual').value;
+    const nova_senha = $('cfgNovaSenha').value;
+    const confirmarSenha = $('cfgConfirmarSenha').value;
+    if (!senha_atual || !nova_senha || !confirmarSenha) {
+        showError('senhaError', 'preencha todos os campos de senha');
+        return;
+    }
+    if (nova_senha !== confirmarSenha) {
+        showError('senhaError', 'senhas não conferem');
+        return;
+    }
+    $('saveSenhaBtn').disabled = true;
+    try {
+        const { ok, data } = await api('/auth/profile', {
+            method: 'PUT',
+            body: { senha_atual, nova_senha, confirmarSenha }
+        });
+        if (!ok || !data.ok) { showError('senhaError', data.error || 'erro ao alterar'); return; }
+        // Server issued new tokens after invalidating other sessions
+        if (data.token) await setPref(TOKEN_KEY, data.token);
+        if (data.refreshToken) await setPref(REFRESH_KEY, data.refreshToken);
+        ['cfgSenhaAtual', 'cfgNovaSenha', 'cfgConfirmarSenha'].forEach((id) => {
+            const el = $(id);
+            if (el) el.value = '';
+        });
+        showSuccess('senhaSuccess', 'Senha alterada! Outras sessões foram encerradas.');
+    } catch (err) {
+        showError('senhaError', 'falha de rede');
+    } finally {
+        $('saveSenhaBtn').disabled = false;
+    }
+}
+
+async function rawFetch(path, { method = 'GET', body, jwt } = {}) {
     const headers = { 'Content-Type': 'application/json' };
     if (jwt) headers['Authorization'] = `Bearer ${jwt}`;
     const res = await fetch(`${SERVER_URL}${path}`, {
@@ -91,6 +209,49 @@ async function api(path, { method = 'GET', body, jwt } = {}) {
     let data;
     try { data = await res.json(); } catch { data = {}; }
     return { ok: res.ok, status: res.status, data };
+}
+
+let refreshInFlight = null;
+
+async function tryRefreshJwt() {
+    if (refreshInFlight) return refreshInFlight;
+    refreshInFlight = (async () => {
+        const refreshToken = await getPref(REFRESH_KEY);
+        if (!refreshToken) return null;
+        const r = await rawFetch('/auth/refresh', {
+            method: 'POST',
+            body: { refreshToken }
+        });
+        if (!r.ok || !r.data?.ok) {
+            console.warn('[AUTH] refresh falhou:', r.data?.error || r.status);
+            return null;
+        }
+        await setPref(TOKEN_KEY, r.data.token);
+        await setPref(REFRESH_KEY, r.data.refreshToken);
+        return r.data.token;
+    })().finally(() => { refreshInFlight = null; });
+    return refreshInFlight;
+}
+
+async function api(path, opts = {}) {
+    let jwt = opts.jwt;
+    if (jwt === undefined && opts.auth !== false) {
+        jwt = await getPref(TOKEN_KEY);
+    }
+    let r = await rawFetch(path, { ...opts, jwt });
+    if (r.status === 401 && jwt && opts.auth !== false && !opts.__retry) {
+        const newJwt = await tryRefreshJwt();
+        if (newJwt) {
+            r = await rawFetch(path, { ...opts, jwt: newJwt, __retry: true });
+        } else {
+            // refresh falhou: força logout sem chamar servidor
+            await removePref(TOKEN_KEY);
+            await removePref(REFRESH_KEY);
+            await removePref(USER_KEY);
+            if (typeof showScreen === 'function') showScreen('Login');
+        }
+    }
+    return r;
 }
 
 // ---------- UI: status / eventos ----------
@@ -255,13 +416,15 @@ async function doLogin() {
     try {
         const { ok, data } = await api('/auth/login', {
             method: 'POST',
-            body: { email, senha }
+            body: { email, senha },
+            auth: false
         });
         if (!ok || !data.ok) {
             showError('loginError', data.error || 'erro ao logar');
             return;
         }
         await setPref(TOKEN_KEY, data.token);
+        if (data.refreshToken) await setPref(REFRESH_KEY, data.refreshToken);
         await setPref(USER_KEY, JSON.stringify(data.user));
         $('loginSenha').value = '';
         await onLoggedIn(data.user);
@@ -284,7 +447,7 @@ async function doRegister() {
     };
     $('registerBtn').disabled = true;
     try {
-        const { ok, data } = await api('/auth/register', { method: 'POST', body });
+        const { ok, data } = await api('/auth/register', { method: 'POST', body, auth: false });
         if (!ok || !data.ok) {
             showError('registerError', data.error || 'erro no cadastro');
             return;
@@ -292,7 +455,8 @@ async function doRegister() {
         // Auto-login após registrar
         const login = await api('/auth/login', {
             method: 'POST',
-            body: { email: body.email, senha: body.senha }
+            body: { email: body.email, senha: body.senha },
+            auth: false
         });
         if (!login.ok || !login.data.ok) {
             // Se por algum motivo o auto-login falhar, manda pra tela de login
@@ -300,6 +464,7 @@ async function doRegister() {
             return;
         }
         await setPref(TOKEN_KEY, login.data.token);
+        if (login.data.refreshToken) await setPref(REFRESH_KEY, login.data.refreshToken);
         await setPref(USER_KEY, JSON.stringify(login.data.user));
         await onLoggedIn(login.data.user);
     } catch (err) {
@@ -315,7 +480,15 @@ async function doLogout() {
         eventSource.close();
         eventSource = null;
     }
+    // Tenta revogar o refresh no servidor (best-effort)
+    try {
+        const refreshToken = await getPref(REFRESH_KEY);
+        if (refreshToken) {
+            await api('/auth/logout', { method: 'POST', body: { refreshToken }, auth: false });
+        }
+    } catch { /* offline ok */ }
     await removePref(TOKEN_KEY);
+    await removePref(REFRESH_KEY);
     await removePref(USER_KEY);
     setStatus('', 'Desconectado');
     showScreen('Login');
@@ -566,16 +739,17 @@ function showBrowserNotification(event) {
     new Notification(title, { body });
 }
 
-function connectSSE() {
-    if (!APP_TOKEN) {
-        setStatus('error', 'Sem token (verifique /config.js)');
+async function connectSSE() {
+    let jwt = await getPref(TOKEN_KEY);
+    if (!jwt) {
+        setStatus('error', 'Sem JWT — faça login');
         return;
     }
     setStatus('connecting', 'Conectando…');
-    const eventsUrl = `${SERVER_URL}/events?token=${encodeURIComponent(APP_TOKEN)}`;
     if (eventSource) eventSource.close();
-    eventSource = new EventSource(eventsUrl);
 
+    const url = `${SERVER_URL}/events?access_token=${encodeURIComponent(jwt)}`;
+    eventSource = new EventSource(url);
     eventSource.onopen = () => setStatus('on', 'Conectado (SSE)');
     eventSource.onmessage = (msg) => {
         try {
@@ -589,7 +763,17 @@ function connectSSE() {
             console.error('Evento inválido:', e, msg.data);
         }
     };
-    eventSource.onerror = () => setStatus('error', 'Reconectando…');
+    eventSource.onerror = async () => {
+        setStatus('error', 'Reconectando…');
+        // EventSource não suporta header Authorization; em 401 ele só fecha
+        // sem distinção. Tentamos refresh — se conseguir, reabre com token novo.
+        const newJwt = await tryRefreshJwt();
+        if (newJwt) {
+            // EventSource reabre sozinho; não dá pra trocar a URL — fecha e recria.
+            if (eventSource) { eventSource.close(); eventSource = null; }
+            setTimeout(() => connectSSE(), 500);
+        }
+    };
 }
 
 // ---------- Bind UI ----------
@@ -598,6 +782,11 @@ function bindUI() {
     $('loginBtn').addEventListener('click', doLogin);
     $('registerBtn').addEventListener('click', doRegister);
     $('logoutBtn').addEventListener('click', doLogout);
+    $('configBtn').addEventListener('click', openConfig);
+    $('configBackBtn').addEventListener('click', () => showScreen('Main'));
+    $('saveProfileBtn').addEventListener('click', doSaveProfile);
+    $('saveSenhaBtn').addEventListener('click', doChangePassword);
+    $('themeToggleBtn').addEventListener('click', toggleTheme);
     $('goToRegister').addEventListener('click', (e) => {
         e.preventDefault();
         clearError('registerError');
@@ -616,13 +805,17 @@ function bindUI() {
     ['regNome', 'regSobrenome', 'regEmail', 'regSenha', 'regConfirmar'].forEach((id) => {
         $(id).addEventListener('keydown', (e) => { if (e.key === 'Enter') doRegister(); });
     });
+    ['cfgNome', 'cfgSobrenome'].forEach((id) => {
+        $(id).addEventListener('keydown', (e) => { if (e.key === 'Enter') doSaveProfile(); });
+    });
 }
 
 // ---------- Init ----------
 
 (async function init() {
+    await loadTheme();
     bindUI();
-    console.log('Claude Notifier app pronto.', { platform, isNative, hasToken: !!APP_TOKEN });
+    console.log('Claude Notifier app pronto.', { platform, isNative });
 
     const jwt = await getPref(TOKEN_KEY);
     const userJson = await getPref(USER_KEY);
