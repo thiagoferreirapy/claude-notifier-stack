@@ -30,7 +30,7 @@ const FRONT_DIR = path.resolve(__dirname, '..', 'front');
 // PreToolUse: segura a resposta HTTP do hook até o app decidir.
 // Map<id, { res, timer, toolName, toolInput, cwd, receivedAt }>
 const pendingDecisions = new Map();
-const DECISION_TIMEOUT_MS = 55_000;
+const DECISION_TIMEOUT_MS = 10_000;
 
 // Tools que não precisam aprovação remota — respondemos {} pro hook (defer pro Claude),
 // que vai aplicar as regras locais (allowlist) e seguir sem pingar o celular.
@@ -216,12 +216,15 @@ app.post('/claude-pretool', requireToken(HOOK_TOKEN, 'HOOK_TOKEN'), async (req, 
                 ? toolPreview.slice(0, 119) + '…'
                 : toolPreview;
             const title = cwdShort
-                ? `🔒 Claude pede permissão — ${cwdShort}`
-                : '🔒 Claude pede permissão';
+                ? `Claude pede permissão — ${cwdShort}`
+                : 'Claude pede permissão';
             const body = toolName
                 ? (toolPreviewShort ? `${toolName}: ${toolPreviewShort}` : toolName)
                 : 'Aguardando autorização';
             const fcmData = {
+                useNativePlugin: 'true',
+                title,
+                body,
                 type: 'claude-asking',
                 id,
                 cwd: cwd || '',
@@ -232,7 +235,6 @@ app.post('/claude-pretool', requireToken(HOOK_TOKEN, 'HOOK_TOKEN'), async (req, 
             const tokens = rows.map(r => r.fcm_token);
             const message = {
                 tokens,
-                notification: { title, body },
                 data: fcmData,
                 android: { priority: 'high' }
             };
@@ -255,12 +257,22 @@ app.post('/claude-pretool', requireToken(HOOK_TOKEN, 'HOOK_TOKEN'), async (req, 
         }
     }
 
-    // Timer de fallback: se ninguém decidir, resp vazia → Claude usa fluxo padrão
+    // Timer de fallback: se o app não decidir, devolve permissionDecision: "ask"
+    // — força o Claude Code a mostrar o prompt na CLI em vez de auto-aprovar
+    // (que é o que `{}` causava em Bash sem allowlist específica).
     const timer = setTimeout(() => {
         if (pendingDecisions.has(id)) {
-            console.log(`[PRETOOL] timeout id=${id} — devolvendo {} (fallback pro Claude)`);
+            console.log(`[PRETOOL] timeout id=${id} — devolvendo "ask" (CLI assume)`);
             pendingDecisions.delete(id);
-            try { res.json({}); } catch { /* já fechou */ }
+            try {
+                res.json({
+                    hookSpecificOutput: {
+                        hookEventName: 'PreToolUse',
+                        permissionDecision: 'ask',
+                        permissionDecisionReason: 'App não respondeu a tempo — pergunta na CLI'
+                    }
+                });
+            } catch { /* já fechou */ }
         }
     }, DECISION_TIMEOUT_MS);
 
@@ -414,12 +426,15 @@ app.post('/claude-stopped', requireToken(HOOK_TOKEN, 'HOOK_TOKEN'), async (req, 
                     ? toolPreview.slice(0, 119) + '…'
                     : toolPreview;
                 title = cwdShort
-                    ? `🔒 Claude pede permissão — ${cwdShort}`
-                    : '🔒 Claude pede permissão';
+                    ? `Claude pede permissão — ${cwdShort}`
+                    : 'Claude pede permissão';
                 body = toolName
                     ? (toolPreviewShort ? `${toolName}: ${toolPreviewShort}` : toolName)
                     : 'Aguardando autorização de tool';
                 fcmData = {
+                    useNativePlugin: 'true',
+                    title,
+                    body,
                     type: event.type,
                     cwd: event.cwd || '',
                     toolName: toolName || '',
@@ -429,18 +444,24 @@ app.post('/claude-stopped', requireToken(HOOK_TOKEN, 'HOOK_TOKEN'), async (req, 
                     receivedAt: event.receivedAt
                 };
             } else if (isWaiting) {
-                title = cwdShort ? `🔔 Claude — ${cwdShort}` : '🔔 Claude precisa da sua atenção';
+                title = cwdShort ? `Claude — ${cwdShort}` : 'Claude precisa da sua atenção';
                 body = event.message;
                 fcmData = {
+                    useNativePlugin: 'true',
+                    title,
+                    body,
                     type: event.type,
                     cwd: event.cwd || '',
                     message: event.message || '',
                     receivedAt: event.receivedAt
                 };
             } else {
-                title = cwdShort ? `🤖 Claude — ${cwdShort}` : '🤖 Claude terminou';
+                title = cwdShort ? `Claude — ${cwdShort}` : 'Claude terminou';
                 body = bodyPreview || `Resposta concluída • ${event.reason}`;
                 fcmData = {
+                    useNativePlugin: 'true',
+                    title,
+                    body,
                     type: event.type,
                     cwd: event.cwd || '',
                     reason: event.reason,
@@ -452,7 +473,6 @@ app.post('/claude-stopped', requireToken(HOOK_TOKEN, 'HOOK_TOKEN'), async (req, 
             const tokens = rows.map(r => r.fcm_token);
             const message = {
                 tokens,
-                notification: { title, body },
                 data: fcmData,
                 android: { priority: 'high' }
             };

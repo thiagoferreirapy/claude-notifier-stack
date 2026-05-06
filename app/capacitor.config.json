@@ -3,7 +3,7 @@
   "appName": "Claude Notifier",
   "webDir": "../front",
   "server": {
-    "url": "https://0abe-200-150-198-40.ngrok-free.app",
+    "url": "https://07b4-2804-1b2-184a-340f-746f-fc7a-822a-6fdf.ngrok-free.app",
     "androidScheme": "https",
     "allowNavigation": [
       "*.ngrok-free.app",

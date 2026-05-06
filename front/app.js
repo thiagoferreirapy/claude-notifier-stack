@@ -14,7 +14,7 @@ const $ = (id) => document.getElementById(id);
 const Capacitor = window.Capacitor || {};
 const Plugins = Capacitor.Plugins || {};
 const PushNotifications = Plugins.PushNotifications;
-const LocalNotifications = Plugins.LocalNotifications;
+const ClaudeNotification = Plugins.ClaudeNotification;
 const Preferences = Plugins.Preferences;
 
 const isNative =
@@ -28,9 +28,13 @@ const APP_TOKEN = config.appToken;
 
 const TOKEN_KEY = 'auth_jwt';
 const USER_KEY = 'auth_user';
+const SERVER_URL_KEY = 'server_url';
 
 let eventSource = null;
 let pushListenersRegistered = false;
+let nativeActionListenerRegistered = false;
+const processedActionKeys = new Set();
+const PROCESSED_KEYS_MAX = 100;
 
 // ---------- Storage ----------
 
@@ -110,6 +114,9 @@ function logEvent(event) {
     li.className = 'event'
         + (isWaiting ? ' event-waiting' : '')
         + (isPermission ? ' event-permission' : '');
+    if (isPermission && event.id) {
+        li.dataset.decisionId = event.id;
+    }
 
     const time = new Date().toLocaleTimeString('pt-BR', {
         hour: '2-digit', minute: '2-digit', second: '2-digit'
@@ -135,6 +142,20 @@ function logEvent(event) {
             <div class="permission-status" hidden></div>
         `;
         const statusEl = li.querySelector('.permission-status');
+        const reasonEl = li.querySelector('.reason');
+
+        let expireTimer = null;
+        if (canDecide) {
+            expireTimer = setTimeout(() => {
+                expireTimer = null;
+                li.querySelectorAll('.perm-btn').forEach(b => b.disabled = true);
+                li.classList.add('event-permission-expired');
+                if (reasonEl) reasonEl.textContent = 'expirou';
+                statusEl.hidden = false;
+                statusEl.textContent = 'Tempo esgotado';
+            }, 60000);
+        }
+
         li.querySelectorAll('.perm-btn').forEach((btn) => {
             btn.addEventListener('click', async () => {
                 const action = btn.getAttribute('data-action');
@@ -156,6 +177,10 @@ function logEvent(event) {
                         li.querySelectorAll('.perm-btn').forEach(b => b.disabled = false);
                         btn.classList.remove('perm-btn-selected');
                         return;
+                    }
+                    if (expireTimer) {
+                        clearTimeout(expireTimer);
+                        expireTimer = null;
                     }
                     statusEl.textContent = decision === 'approve' ? 'Aprovado ✓' : 'Negado ✗';
                 } catch (err) {
@@ -181,20 +206,32 @@ function logEvent(event) {
                 <time>${time}</time>
                 <span class="path">${escapeHtml(cwd)}</span>
                 <span class="reason">${escapeHtml(reasonLabel)}</span>
-                ${hasBody ? '<button class="expand-btn" type="button" aria-expanded="false" aria-label="Expandir">▾</button>' : ''}
+                ${hasBody ? '<span class="expand-icon" aria-hidden="true">▾</span>' : ''}
             </div>
             ${preview ? `<div class="event-preview">${escapeHtml(preview)}</div>` : ''}
             ${hasBody ? `<pre class="event-body" hidden>${escapeHtml(text)}</pre>` : ''}
         `;
 
         if (hasBody) {
-            const btn = li.querySelector('.expand-btn');
+            li.classList.add('event-expandable');
+            li.setAttribute('role', 'button');
+            li.setAttribute('aria-expanded', 'false');
+            li.tabIndex = 0;
+            const icon = li.querySelector('.expand-icon');
             const body = li.querySelector('.event-body');
-            btn.addEventListener('click', () => {
-                const expanded = btn.getAttribute('aria-expanded') === 'true';
-                btn.setAttribute('aria-expanded', String(!expanded));
-                btn.textContent = expanded ? '▾' : '▴';
+            const toggle = () => {
+                const expanded = li.getAttribute('aria-expanded') === 'true';
+                li.setAttribute('aria-expanded', String(!expanded));
+                li.classList.toggle('expanded', !expanded);
+                if (icon) icon.textContent = expanded ? '▾' : '▴';
                 body.hidden = expanded;
+            };
+            li.addEventListener('click', toggle);
+            li.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    toggle();
+                }
             });
         }
     }
@@ -289,8 +326,16 @@ async function onLoggedIn(user) {
     $('userEmail').textContent = user.email;
     showScreen('Main');
 
+    // Persiste server_url pra o ClaudeActionReceiver nativo conseguir fazer
+    // POST /decide direto (sem abrir o app) quando o usuário toca em Yes/No
+    // direto na notificação.
+    await setPref(SERVER_URL_KEY, SERVER_URL);
+
     if (isNative) {
         await registerForPush();
+        // Cold start: a ação que abriu o app pode ter chegado antes do listener registrar.
+        // Espera 1s pro WebView terminar de subir e busca a ação pendente.
+        setTimeout(() => { checkInitialNativeAction(); }, 1000);
     } else {
         await ensureBrowserNotificationPermission();
         connectSSE();
@@ -314,32 +359,7 @@ async function registerForPush() {
         return;
     }
 
-    // Local notifications: usadas pra exibir manualmente quando o push chega em foreground
-    // (Android suprime auto-display de FCM com app aberto). No Android, compartilha a
-    // mesma POST_NOTIFICATIONS já concedida pro push, então só checa.
-    if (LocalNotifications) {
-        try {
-            const localPerm = await LocalNotifications.checkPermissions();
-            if (localPerm.display !== 'granted') {
-                await LocalNotifications.requestPermissions();
-            }
-            await LocalNotifications.registerActionTypes({
-                types: [{
-                    id: 'PERMISSION_REQUEST',
-                    actions: [
-                        { id: 'yes', title: 'Yes' },
-                        { id: 'yes_all', title: 'Yes, allow for all projects' },
-                        { id: 'no', title: 'No', destructive: true }
-                    ]
-                }]
-            });
-            LocalNotifications.addListener('localNotificationActionPerformed', (event) => {
-                console.log('[LOCAL] action:', event.actionId, 'extra:', event.notification?.extra);
-            });
-        } catch (err) {
-            console.warn('[LOCAL] falha ao verificar permissão:', err);
-        }
-    }
+    registerNativeActionListener();
 
     setStatus('connecting', 'Registrando no FCM…');
 
@@ -371,40 +391,120 @@ async function registerForPush() {
             setStatus('error', 'Erro no FCM');
         });
 
-        PushNotifications.addListener('pushNotificationReceived', async (notification) => {
+        // pushNotificationReceived só dispara quando o app está em foreground.
+        // O ClaudeMessagingService nativo já interceptou e desenhou a notificação;
+        // aqui só registra o evento na lista da UI.
+        PushNotifications.addListener('pushNotificationReceived', (notification) => {
             console.log('[PUSH] foreground:', notification);
             const data = notification.data || {};
             logEvent(eventFromPushData(data));
-
-            // App em foreground: Android não exibe automaticamente o push do FCM.
-            // Disparamos uma local notification espelhando o título/body pra aparecer na bandeja.
-            if (LocalNotifications) {
-                try {
-                    const isPermission = data.type === 'claude-permission-request';
-                    await LocalNotifications.schedule({
-                        notifications: [{
-                            id: Math.floor(Math.random() * 2_000_000_000),
-                            title: notification.title || '🤖 Claude',
-                            body: notification.body || '',
-                            schedule: { at: new Date(Date.now() + 50) },
-                            extra: data,
-                            ...(isPermission ? { actionTypeId: 'PERMISSION_REQUEST' } : {})
-                        }]
-                    });
-                } catch (err) {
-                    console.error('[LOCAL] erro ao schedulizar:', err);
-                }
-            }
         });
 
+        // Tap no corpo da notificação quando ela vem do caminho default do FCM
+        // (não devia acontecer com useNativePlugin=true, mas mantemos por segurança).
         PushNotifications.addListener('pushNotificationActionPerformed', (action) => {
-            console.log('[PUSH] tap:', action);
+            console.log('[PUSH] tap (default path):', action);
             const data = action.notification?.data || {};
             logEvent(eventFromPushData(data));
         });
     }
 
     await PushNotifications.register();
+}
+
+// ---------- Plugin nativo: ações de notificação ----------
+
+function rememberActionKey(key) {
+    if (!key) return false;
+    if (processedActionKeys.has(key)) return false;
+    processedActionKeys.add(key);
+    if (processedActionKeys.size > PROCESSED_KEYS_MAX) {
+        const first = processedActionKeys.values().next().value;
+        processedActionKeys.delete(first);
+    }
+    return true;
+}
+
+function markPermissionDecidedInUI(decisionId, decision, statusText) {
+    if (!decisionId) return;
+    const li = document.querySelector(`li.event-permission[data-decision-id="${CSS.escape(decisionId)}"]`);
+    if (!li) return;
+    li.querySelectorAll('.perm-btn').forEach(b => {
+        b.disabled = true;
+        if (b.getAttribute('data-action') === decision) {
+            b.classList.add('perm-btn-selected');
+        }
+    });
+    const statusEl = li.querySelector('.permission-status');
+    if (statusEl) {
+        statusEl.hidden = false;
+        statusEl.textContent = statusText;
+    }
+}
+
+async function handleNativeAction(payload) {
+    if (!payload || !payload.action) return;
+    const key = `${payload.action}:${payload.decisionId || payload.notificationId || ''}`;
+    if (!rememberActionKey(key)) {
+        console.log('[NATIVE] ação duplicada, ignorada:', key);
+        return;
+    }
+    console.log('[NATIVE] action:', payload);
+
+    if (payload.action === 'APPROVE' || payload.action === 'DENY') {
+        if (!payload.decisionId) return;
+        const decision = payload.action === 'APPROVE' ? 'approve' : 'deny';
+        markPermissionDecidedInUI(payload.decisionId, decision, 'Enviando…');
+        try {
+            const jwt = await getPref(TOKEN_KEY);
+            const { ok, data } = await api('/decide', {
+                method: 'POST',
+                jwt,
+                body: { id: payload.decisionId, decision }
+            });
+            if (!ok || !data.ok) {
+                console.warn('[NATIVE] /decide falhou:', data.error || 'erro');
+                markPermissionDecidedInUI(payload.decisionId, decision, `Falha: ${data.error || 'erro'}`);
+                return;
+            }
+            markPermissionDecidedInUI(
+                payload.decisionId,
+                decision,
+                decision === 'approve' ? 'Aprovado ✓' : 'Negado ✗'
+            );
+        } catch (err) {
+            console.error('[NATIVE] /decide erro:', err);
+            markPermissionDecidedInUI(payload.decisionId, decision, 'Falha de rede');
+        }
+    }
+}
+
+function registerNativeActionListener() {
+    if (!ClaudeNotification || nativeActionListenerRegistered) return;
+    nativeActionListenerRegistered = true;
+    ClaudeNotification.addListener('actionPerformed', handleNativeAction);
+    // Decisão tomada via botão da notificação (sem abrir o app):
+    // o ClaudeActionReceiver fez o POST direto e mandou broadcast in-process.
+    ClaudeNotification.addListener('decisionMade', (payload) => {
+        if (!payload || !payload.decisionId || !payload.decision) return;
+        const key = `BROADCAST:${payload.decision}:${payload.decisionId}`;
+        if (!rememberActionKey(key)) return;
+        markPermissionDecidedInUI(
+            payload.decisionId,
+            payload.decision,
+            payload.decision === 'approve' ? 'Aprovado ✓' : 'Negado ✗'
+        );
+    });
+}
+
+async function checkInitialNativeAction() {
+    if (!ClaudeNotification) return;
+    try {
+        const initial = await ClaudeNotification.getInitialAction();
+        if (initial && initial.action) await handleNativeAction(initial);
+    } catch (err) {
+        console.warn('[NATIVE] getInitialAction falhou:', err);
+    }
 }
 
 // ---------- SSE (browser/debug) ----------
@@ -452,15 +552,15 @@ function showBrowserNotification(event) {
     let title;
     let body;
     if (isPermission) {
-        title = cwd ? `🔒 Claude pede permissão — ${cwd}` : '🔒 Claude pede permissão';
+        title = cwd ? `Claude pede permissão — ${cwd}` : 'Claude pede permissão';
         body = event.toolName
             ? `${event.toolName}: ${event.toolPreview || ''}`
             : 'Aguardando autorização';
     } else if (isWaiting) {
-        title = cwd ? `🔔 Claude — ${cwd}` : '🔔 Claude precisa da sua atenção';
+        title = cwd ? `Claude — ${cwd}` : 'Claude precisa da sua atenção';
         body = event.message || 'Aguardando entrada';
     } else {
-        title = cwd ? `🤖 Claude — ${cwd}` : '🤖 Claude terminou';
+        title = cwd ? `Claude — ${cwd}` : 'Claude terminou';
         body = (event.lastMessage || '').trim().split('\n')[0] || `Resposta concluída • ${event.reason}`;
     }
     new Notification(title, { body });
