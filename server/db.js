@@ -66,6 +66,15 @@ db.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS idx_usuarios_hook_token
         ON usuarios(hook_token) WHERE hook_token IS NOT NULL;
 
+    CREATE TABLE IF NOT EXISTS allowed_tools (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+        tool_name TEXT NOT NULL,
+        created_at TEXT DEFAULT (datetime('now')),
+        UNIQUE(user_id, tool_name)
+    );
+    CREATE INDEX IF NOT EXISTS idx_allowed_tools_user ON allowed_tools(user_id);
+
     CREATE TABLE IF NOT EXISTS refresh_tokens (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
@@ -162,7 +171,11 @@ const stmts = {
     purgeExpiredRefresh: db.prepare(`
         DELETE FROM refresh_tokens
         WHERE datetime(expires_at) < datetime('now') OR revoked_at IS NOT NULL
-    `)
+    `),
+    addAllowedTool: db.prepare(`INSERT OR IGNORE INTO allowed_tools (user_id, tool_name) VALUES (?, ?)`),
+    removeAllowedTool: db.prepare(`DELETE FROM allowed_tools WHERE user_id = ? AND tool_name = ?`),
+    listAllowedTools: db.prepare(`SELECT tool_name FROM allowed_tools WHERE user_id = ? ORDER BY tool_name`),
+    isToolAllowed: db.prepare(`SELECT 1 FROM allowed_tools WHERE user_id = ? AND tool_name = ? LIMIT 1`)
 };
 
 function createUser({ nome, sobrenome, email, senhaHash }) {
@@ -242,6 +255,22 @@ function purgeExpiredRefreshTokens() {
     stmts.purgeExpiredRefresh.run();
 }
 
+function addAllowedTool(userId, toolName) {
+    stmts.addAllowedTool.run(userId, toolName);
+}
+
+function removeAllowedTool(userId, toolName) {
+    stmts.removeAllowedTool.run(userId, toolName);
+}
+
+function listAllowedTools(userId) {
+    return stmts.listAllowedTools.all(userId).map(r => r.tool_name);
+}
+
+function isToolAllowed(userId, toolName) {
+    return !!stmts.isToolAllowed.get(userId, toolName);
+}
+
 module.exports = {
     db,
     createUser,
@@ -262,5 +291,9 @@ module.exports = {
     findRefreshToken,
     revokeRefreshTokenById,
     revokeAllRefreshForUser,
-    purgeExpiredRefreshTokens
+    purgeExpiredRefreshTokens,
+    addAllowedTool,
+    removeAllowedTool,
+    listAllowedTools,
+    isToolAllowed
 };

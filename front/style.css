@@ -482,3 +482,130 @@ button.ghost:hover {
 .theme-toggle:active {
     opacity: 0.7;
 }
+
+/* ---------- Modal ---------- */
+
+.modal-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.55);
+    display: flex;
+    align-items: flex-end;
+    z-index: 200;
+    animation: modalFadeIn 0.15s ease;
+}
+
+.modal-card {
+    background: var(--surface);
+    border-radius: 20px 20px 0 0;
+    padding: 24px 20px calc(24px + env(safe-area-inset-bottom));
+    width: 100%;
+    animation: modalSlideUp 0.22s ease;
+}
+
+.modal-title {
+    font-size: 17px;
+    font-weight: 700;
+    margin: 0 0 8px;
+    letter-spacing: -0.01em;
+}
+
+.modal-body {
+    color: var(--text-dim);
+    font-size: 14px;
+    line-height: 1.5;
+    margin: 0 0 20px;
+}
+
+.modal-body strong {
+    color: var(--text);
+}
+
+.modal-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+@keyframes modalFadeIn {
+    from { opacity: 0; }
+    to   { opacity: 1; }
+}
+
+@keyframes modalSlideUp {
+    from { transform: translateY(30px); opacity: 0; }
+    to   { transform: translateY(0);    opacity: 1; }
+}
+
+@media (min-width: 500px) {
+    .modal-overlay { align-items: center; padding: 20px; }
+    .modal-card {
+        border-radius: 16px;
+        padding: 24px;
+        max-width: 380px;
+        margin: 0 auto;
+        width: 100%;
+    }
+}
+
+/* ---------- Botão "Aprovar sempre" ---------- */
+
+.perm-always {
+    color: var(--warning);
+    border-color: transparent;
+    background: transparent;
+    font-size: 12px;
+    padding: 8px 10px;
+}
+
+.perm-always:hover:not(:disabled) {
+    border-color: var(--warning);
+    background: rgba(245, 158, 11, 0.08);
+}
+
+.perm-always:disabled {
+    opacity: 0.35;
+}
+
+.perm-countdown {
+    margin-left: auto;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-dim);
+    flex-shrink: 0;
+    transition: color 0.3s;
+}
+
+.perm-countdown.urgent   { color: var(--warning); }
+.perm-countdown.critical { color: var(--error); font-weight: 600; }
+
+/* ---------- Lista de tools liberadas (Config) ---------- */
+
+.allowed-tools-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.allowed-tool-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 14px;
+}
+
+.allowed-tool-item:last-child {
+    border-bottom: none;
+    padding-bottom: 0;
+}
+
+.allowed-tool-item button {
+    width: auto;
+    padding: 5px 10px;
+    font-size: 12px;
+    color: var(--error);
+    border-color: transparent;
+    background: transparent;
+}

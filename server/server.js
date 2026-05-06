@@ -29,7 +29,11 @@ const {
     updateUserFcm,
     findUserByHookToken,
     rotateHookTokenFor,
-    purgeExpiredRefreshTokens
+    purgeExpiredRefreshTokens,
+    addAllowedTool,
+    removeAllowedTool,
+    listAllowedTools,
+    isToolAllowed
 } = require('./db');
 const auth = require('./auth');
 
@@ -225,6 +229,19 @@ app.post('/auth/hook-token', auth.requireAuth, (req, res) => {
     res.json({ ok: true, hookToken: req.user.hook_token, rotated: false });
 });
 
+// ---------- Tools sempre permitidas (autenticado) ----------
+
+app.get('/auth/allowed-tools', auth.requireAuth, (req, res) => {
+    res.json({ ok: true, tools: listAllowedTools(req.user.id) });
+});
+
+app.delete('/auth/allowed-tools/:tool', auth.requireAuth, (req, res) => {
+    const tool = decodeURIComponent(req.params.tool);
+    removeAllowedTool(req.user.id, tool);
+    console.log(`[ALLOWED] ${tool} removida para ${req.user.email}`);
+    res.json({ ok: true });
+});
+
 // ---------- Perfil do usuário (autenticado) ----------
 
 app.put('/auth/profile', auth.requireAuth, async (req, res) => {
@@ -297,6 +314,18 @@ app.post('/claude-pretool', requireHookToken, async (req, res) => {
         ? (toolInput.command || toolInput.file_path || toolInput.path || toolInput.url || toolInput.pattern || '')
         : '';
     const cwd = payload.cwd || null;
+
+    // Tool que o usuário marcou como "sempre aprovar" — responde allow direto, sem push.
+    if (req.hookUser && toolName && isToolAllowed(req.hookUser.id, toolName)) {
+        console.log(`[PRETOOL] ${toolName} → sempre permitida (${req.hookUser.email})`);
+        return res.json({
+            hookSpecificOutput: {
+                hookEventName: 'PreToolUse',
+                permissionDecision: 'allow',
+                permissionDecisionReason: 'Aprovado permanentemente pelo usuário'
+            }
+        });
+    }
 
     // Read-only / sempre seguro: responde {} (defer pro Claude) sem pingar o app.
     if (toolName && SAFE_TOOLS.has(toolName)) {
@@ -411,7 +440,7 @@ app.post('/claude-pretool', requireHookToken, async (req, res) => {
 // ---------- App decide a permissão ----------
 
 app.post('/decide', auth.requireAuth, (req, res) => {
-    const { id, decision, reason } = req.body || {};
+    const { id, decision, reason, allowAlways } = req.body || {};
     if (!id || typeof id !== 'string') {
         return res.status(400).json({ error: 'id obrigatório' });
     }
@@ -435,9 +464,14 @@ app.post('/decide', auth.requireAuth, (req, res) => {
         }
     };
 
+    if (decision === 'approve' && allowAlways && pending.toolName) {
+        addAllowedTool(req.user.id, pending.toolName);
+        console.log(`[DECIDE] ${pending.toolName} adicionada em always-allowed para ${req.user.email}`);
+    }
+
     try {
         pending.res.json(hookResponse);
-        console.log(`[DECIDE] id=${id} → ${decision} (user: ${req.user.email}, tool: ${pending.toolName || '?'})`);
+        console.log(`[DECIDE] id=${id} → ${decision}${allowAlways ? ' (always)' : ''} (user: ${req.user.email}, tool: ${pending.toolName || '?'})`);
     } catch (err) {
         console.error('[DECIDE] erro ao responder hook pendente:', err.message);
         return res.status(500).json({ error: 'falha ao responder o hook' });

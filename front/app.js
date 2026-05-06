@@ -92,6 +92,28 @@ function clearSuccess(elId) {
     if (el) el.hidden = true;
 }
 
+// ---------- Modal ----------
+
+function showConfirmModal({ title, body, confirmLabel = 'Confirmar', onConfirm }) {
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-overlay';
+    overlay.innerHTML = `
+        <div class="modal-card">
+            <p class="modal-title">${escapeHtml(title)}</p>
+            <p class="modal-body">${body}</p>
+            <div class="modal-actions">
+                <button class="primary modal-confirm">${escapeHtml(confirmLabel)}</button>
+                <button class="ghost modal-cancel">Cancelar</button>
+            </div>
+        </div>
+    `;
+    document.body.appendChild(overlay);
+    const close = () => overlay.remove();
+    overlay.querySelector('.modal-confirm').addEventListener('click', () => { close(); onConfirm(); });
+    overlay.querySelector('.modal-cancel').addEventListener('click', close);
+    overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+}
+
 // ---------- Theme ----------
 
 async function applyTheme(theme) {
@@ -113,6 +135,29 @@ async function toggleTheme() {
 
 // ---------- Config screen ----------
 
+async function loadAllowedTools() {
+    const list = $('allowedToolsList');
+    if (!list) return;
+    try {
+        const { ok, data } = await api('/auth/allowed-tools');
+        if (!ok || !data.ok || !data.tools.length) {
+            list.innerHTML = '<li class="empty">Nenhuma tool liberada ainda</li>';
+            return;
+        }
+        list.innerHTML = '';
+        for (const tool of data.tools) {
+            const li = document.createElement('li');
+            li.className = 'allowed-tool-item';
+            li.innerHTML = `<span>${escapeHtml(tool)}</span><button class="ghost">Remover</button>`;
+            li.querySelector('button').addEventListener('click', async () => {
+                const { ok } = await api(`/auth/allowed-tools/${encodeURIComponent(tool)}`, { method: 'DELETE' });
+                if (ok) loadAllowedTools();
+            });
+            list.appendChild(li);
+        }
+    } catch { /* offline ok */ }
+}
+
 async function openConfig() {
     const userJson = await getPref(USER_KEY);
     if (userJson) {
@@ -130,6 +175,7 @@ async function openConfig() {
     });
     ['profileError', 'profileSuccess', 'senhaError', 'senhaSuccess'].forEach(clearError);
     ['profileError', 'profileSuccess', 'senhaError', 'senhaSuccess'].forEach(clearSuccess);
+    loadAllowedTools();
     showScreen('Config');
 }
 
@@ -288,68 +334,112 @@ function logEvent(event) {
         const toolName = event.toolName || '?';
         const toolPreview = event.toolPreview || '';
         const decisionId = event.id || null;
-        const canDecide = !!decisionId; // só PreToolUse (claude-asking) tem id; legacy claude-permission-request não
+        const canDecide = !!decisionId;
+
+        // Calcula tempo restante sincronizado com o timeout do servidor (10s)
+        const SERVER_TIMEOUT_MS = 10000;
+        const elapsedMs = event.receivedAt
+            ? Math.max(0, Date.now() - new Date(event.receivedAt).getTime())
+            : 0;
+        const remainingMs = Math.max(1000, SERVER_TIMEOUT_MS - elapsedMs);
+        let secondsLeft = Math.ceil(remainingMs / 1000);
+
         li.innerHTML = `
             <div class="event-head">
                 <time>${time}</time>
                 <span class="path">${escapeHtml(cwd)}</span>
                 <span class="reason">permissão</span>
+                ${canDecide ? `<span class="perm-countdown">${secondsLeft}s</span>` : ''}
             </div>
             <div class="event-preview"><strong>${escapeHtml(toolName)}</strong>${toolPreview ? ': ' + escapeHtml(toolPreview) : ''}</div>
             <div class="permission-actions">
                 <button type="button" class="perm-btn perm-yes" data-action="approve"${canDecide ? '' : ' disabled'}>Yes</button>
                 <button type="button" class="perm-btn perm-no" data-action="deny"${canDecide ? '' : ' disabled'}>No</button>
+                ${canDecide ? `<button type="button" class="perm-btn perm-always" data-action="always">Aprovar sempre</button>` : ''}
             </div>
             <div class="permission-status" hidden></div>
         `;
         const statusEl = li.querySelector('.permission-status');
         const reasonEl = li.querySelector('.reason');
+        const countdownEl = li.querySelector('.perm-countdown');
+
+        const disableAll = () => li.querySelectorAll('.perm-btn').forEach(b => b.disabled = true);
+        const enableAll  = () => li.querySelectorAll('.perm-btn').forEach(b => b.disabled = false);
 
         let expireTimer = null;
+        let countdownInterval = null;
+
+        const clearTimers = () => {
+            if (expireTimer) { clearTimeout(expireTimer); expireTimer = null; }
+            if (countdownInterval) { clearInterval(countdownInterval); countdownInterval = null; }
+            if (countdownEl) countdownEl.hidden = true;
+        };
+        li._clearTimers = clearTimers;
+
+        const sendDecide = async (btn, decision, allowAlways = false) => {
+            disableAll();
+            btn.classList.add('perm-btn-selected');
+            statusEl.hidden = false;
+            statusEl.textContent = 'Enviando…';
+            try {
+                const { ok, data } = await api('/decide', {
+                    method: 'POST',
+                    body: { id: decisionId, decision, ...(allowAlways ? { allowAlways: true } : {}) }
+                });
+                if (!ok || !data.ok) {
+                    statusEl.textContent = `Falha: ${data.error || 'erro'}`;
+                    enableAll();
+                    btn.classList.remove('perm-btn-selected');
+                    return;
+                }
+                clearTimers();
+                if (allowAlways) statusEl.textContent = 'Sempre aprovada';
+                else statusEl.textContent = decision === 'approve' ? 'Aprovado ✓' : 'Negado ✗';
+            } catch (err) {
+                console.error('[DECIDE] erro:', err);
+                statusEl.textContent = 'Falha de rede';
+                enableAll();
+                btn.classList.remove('perm-btn-selected');
+            }
+        };
+
         if (canDecide) {
+            countdownInterval = setInterval(() => {
+                secondsLeft--;
+                if (countdownEl) {
+                    countdownEl.textContent = `${secondsLeft}s`;
+                    if (secondsLeft <= 3)       countdownEl.className = 'perm-countdown critical';
+                    else if (secondsLeft <= 5)  countdownEl.className = 'perm-countdown urgent';
+                }
+                if (secondsLeft <= 0) { clearInterval(countdownInterval); countdownInterval = null; }
+            }, 1000);
+
             expireTimer = setTimeout(() => {
-                expireTimer = null;
-                li.querySelectorAll('.perm-btn').forEach(b => b.disabled = true);
+                clearTimers();
+                disableAll();
                 li.classList.add('event-permission-expired');
                 if (reasonEl) reasonEl.textContent = 'expirou';
                 statusEl.hidden = false;
                 statusEl.textContent = 'Tempo esgotado';
-            }, 60000);
+            }, remainingMs);
         }
 
         li.querySelectorAll('.perm-btn').forEach((btn) => {
             btn.addEventListener('click', async () => {
                 const action = btn.getAttribute('data-action');
                 if (!decisionId) return;
-                li.querySelectorAll('.perm-btn').forEach(b => b.disabled = true);
-                btn.classList.add('perm-btn-selected');
-                statusEl.hidden = false;
-                statusEl.textContent = 'Enviando…';
-                try {
-                    const jwt = await getPref(TOKEN_KEY);
-                    const decision = action === 'deny' ? 'deny' : 'approve';
-                    const { ok, data } = await api('/decide', {
-                        method: 'POST',
-                        jwt,
-                        body: { id: decisionId, decision }
+
+                if (action === 'always') {
+                    showConfirmModal({
+                        title: 'Aprovar sempre?',
+                        body: `<strong>${escapeHtml(toolName)}</strong> será aprovada automaticamente em todas as próximas solicitações.`,
+                        confirmLabel: 'Aprovar sempre',
+                        onConfirm: () => sendDecide(btn, 'approve', true)
                     });
-                    if (!ok || !data.ok) {
-                        statusEl.textContent = `Falha: ${data.error || 'erro'}`;
-                        li.querySelectorAll('.perm-btn').forEach(b => b.disabled = false);
-                        btn.classList.remove('perm-btn-selected');
-                        return;
-                    }
-                    if (expireTimer) {
-                        clearTimeout(expireTimer);
-                        expireTimer = null;
-                    }
-                    statusEl.textContent = decision === 'approve' ? 'Aprovado ✓' : 'Negado ✗';
-                } catch (err) {
-                    console.error('[DECIDE] erro:', err);
-                    statusEl.textContent = 'Falha de rede';
-                    li.querySelectorAll('.perm-btn').forEach(b => b.disabled = false);
-                    btn.classList.remove('perm-btn-selected');
+                    return;
                 }
+
+                await sendDecide(btn, action === 'deny' ? 'deny' : 'approve');
             });
         });
     } else {
@@ -602,6 +692,7 @@ function markPermissionDecidedInUI(decisionId, decision, statusText) {
     if (!decisionId) return;
     const li = document.querySelector(`li.event-permission[data-decision-id="${CSS.escape(decisionId)}"]`);
     if (!li) return;
+    if (li._clearTimers) li._clearTimers();
     li.querySelectorAll('.perm-btn').forEach(b => {
         b.disabled = true;
         if (b.getAttribute('data-action') === decision) {
