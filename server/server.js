@@ -56,7 +56,7 @@ function logIdent(emailOrUser) {
 // PreToolUse: segura a resposta HTTP do hook até o app decidir.
 // Map<id, { res, timer, toolName, toolInput, cwd, receivedAt }>
 const pendingDecisions = new Map();
-const DECISION_TIMEOUT_MS = 10_000;
+const DECISION_TIMEOUT_MS = 30_000;
 
 // Tools que não precisam aprovação remota — respondemos {} pro hook (defer pro Claude),
 // que vai aplicar as regras locais (allowlist) e seguir sem pingar o celular.
