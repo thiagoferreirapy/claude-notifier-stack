@@ -2,7 +2,7 @@
   "name": "claude-notifier-vscode",
   "displayName": "Claude Notifier",
   "description": "Liga/desliga os hooks do Claude Notifier no settings.json com 1 clique.",
-  "version": "0.2.5",
+  "version": "0.2.8",
   "publisher": "claudenotifier",
   "private": true,
   "engines": {
@@ -48,6 +48,10 @@
       {
         "command": "claudeNotifier.toggleRelay",
         "title": "Claude Notifier: Toggle Relay de Prompts"
+      },
+      {
+        "command": "claudeNotifier.setRelayTarget",
+        "title": "Claude Notifier: Escolher Terminal do Relay"
       }
     ],
     "configuration": {

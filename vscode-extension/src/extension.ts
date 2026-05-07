@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import * as os from "os";
 import { disable, enable, getSettingsPath, isEnabled, HookConfig } from "./settingsManager";
 
 const CONFIG_NAMESPACE = "claudeNotifier";
@@ -7,6 +8,7 @@ const STATE_USER_EMAIL = "claudeNotifier.userEmail";
 const STATE_REFRESH_TOKEN = "claudeNotifier.refreshToken";
 const STATE_ACCESS_TOKEN = "claudeNotifier.accessToken";
 const STATE_RELAY_ENABLED = "claudeNotifier.relayEnabled";
+const STATE_RELAY_TARGET_TERMINAL = "claudeNotifier.relayTargetTerminal";
 
 let statusBarItem: vscode.StatusBarItem | undefined;
 let extensionContext: vscode.ExtensionContext;
@@ -42,17 +44,73 @@ function isRelayEnabled(): boolean {
     return !!extensionContext.globalState.get<boolean>(STATE_RELAY_ENABLED);
 }
 
+function getRelayTargetName(): string | undefined {
+    return extensionContext.globalState.get<string>(STATE_RELAY_TARGET_TERMINAL);
+}
+
+// Identificador da janela: workspace + hostname, sanitizado e truncado.
+// O app usa esse label pra escolher pra qual janela enviar o prompt.
+function getRelayLabel(): string {
+    const folders = vscode.workspace.workspaceFolders;
+    const workspace = folders && folders.length > 0 ? folders[0].name : "no-workspace";
+    const host = os.hostname();
+    const raw = `${workspace}-${host}`;
+    return raw.replace(/[^\w.-]/g, "_").slice(0, 80);
+}
+
 function handleRelayPrompt(text: string): void {
-    const claudeTerminal = vscode.window.terminals.find((t) => /claude/i.test(t.name));
-    const target = claudeTerminal ?? vscode.window.activeTerminal;
-    if (target) {
-        target.show(true);
-        target.sendText(text, true);
-        vscode.window.setStatusBarMessage(`[Relay] Prompt enviado para "${target.name}"`, 4000);
-    } else {
-        vscode.env.clipboard.writeText(text).then(() => {
-            vscode.window.showInformationMessage(`[Relay] Prompt copiado — cole no Claude (Ctrl+V).`);
+    const targetName = getRelayTargetName();
+    let target: vscode.Terminal | undefined;
+    if (targetName) {
+        target = vscode.window.terminals.find((t) => t.name === targetName);
+    }
+    if (!target) {
+        target = vscode.window.terminals.find((t) => /claude/i.test(t.name));
+    }
+    // Sem terminal Claude: ignora — outra janela do VS Code (que tenha) deve tratar.
+    if (!target) return;
+    target.show(true);
+    target.sendText(text, true);
+    vscode.window.setStatusBarMessage(`[Relay] Prompt enviado para "${target.name}"`, 4000);
+}
+
+async function runSetRelayTarget(): Promise<void> {
+    const terminals = vscode.window.terminals;
+    if (terminals.length === 0) {
+        vscode.window.showWarningMessage(
+            "Nenhum terminal aberto. Abra o terminal do Claude antes de escolher."
+        );
+        return;
+    }
+    const current = getRelayTargetName();
+    type Item = vscode.QuickPickItem & { value: string | null };
+    const items: Item[] = [
+        {
+            label: "Auto (detecta terminal com 'claude' no nome)",
+            description: !current ? "(atual)" : undefined,
+            value: null,
+            picked: !current
+        }
+    ];
+    terminals.forEach((t) => {
+        items.push({
+            label: t.name,
+            description: current === t.name ? "(atual)" : undefined,
+            value: t.name,
+            picked: current === t.name
         });
+    });
+    const choice = await vscode.window.showQuickPick(items, {
+        placeHolder: "Escolha o terminal que vai receber prompts do celular",
+        ignoreFocusOut: true
+    });
+    if (!choice) return;
+    if (choice.value === null) {
+        await extensionContext.globalState.update(STATE_RELAY_TARGET_TERMINAL, undefined);
+        vscode.window.showInformationMessage("Relay: modo Auto.");
+    } else {
+        await extensionContext.globalState.update(STATE_RELAY_TARGET_TERMINAL, choice.value);
+        vscode.window.showInformationMessage(`Relay direcionado para "${choice.value}".`);
     }
 }
 
@@ -67,7 +125,8 @@ async function relayPollLoop(): Promise<void> {
         const timeoutId = setTimeout(() => relayAbortController?.abort(), 36_000);
         try {
             const jwt = extensionContext.globalState.get<string>(STATE_ACCESS_TOKEN) || "";
-            const res = await fetch(`${serverUrl}/relay/poll`, {
+            const label = encodeURIComponent(getRelayLabel());
+            const res = await fetch(`${serverUrl}/relay/poll?label=${label}`, {
                 headers: { Authorization: `Bearer ${jwt}` },
                 signal: relayAbortController.signal
             });
@@ -522,7 +581,8 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.commands.registerCommand("claudeNotifier.logout", runLogout),
         vscode.commands.registerCommand("claudeNotifier.rotateToken", runRotateToken),
         vscode.commands.registerCommand("claudeNotifier.setServerUrl", runSetServerUrl),
-        vscode.commands.registerCommand("claudeNotifier.toggleRelay", runToggleRelay)
+        vscode.commands.registerCommand("claudeNotifier.toggleRelay", runToggleRelay),
+        vscode.commands.registerCommand("claudeNotifier.setRelayTarget", runSetRelayTarget)
     );
 
     // Verifica sessão ao iniciar e reconecta relay se tudo ok

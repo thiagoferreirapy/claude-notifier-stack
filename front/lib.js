@@ -1,11 +1,12 @@
 // Utilitários compartilhados — importados por todas as views
 
-export const SERVER_URL     = window.location.origin;
-export const TOKEN_KEY      = 'auth_jwt';
-export const REFRESH_KEY    = 'auth_refresh';
-export const USER_KEY       = 'auth_user';
-export const SERVER_URL_KEY = 'server_url';
-export const THEME_KEY      = 'app_theme';
+export const SERVER_URL            = window.location.origin;
+export const TOKEN_KEY             = 'auth_jwt';
+export const REFRESH_KEY           = 'auth_refresh';
+export const USER_KEY              = 'auth_user';
+export const SERVER_URL_KEY        = 'server_url';
+export const THEME_KEY             = 'app_theme';
+export const RELAY_TARGET_LABEL_KEY = 'relay_target_label';
 
 const _Cap     = window.Capacitor || {};
 const _Plugins = _Cap.Plugins || {};

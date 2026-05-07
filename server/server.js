@@ -721,12 +721,18 @@ app.post('/relay/toggle', auth.requireAuth, (req, res) => {
 // GET /relay/poll — extensão VS Code mantém esta conexão aberta (long-poll)
 // Quando um prompt chega via /relay/prompt, a resposta é enviada aqui.
 // Timeout de 30s: extensão recebe 204 e poll imediatamente de novo.
+// Query opcional `?label=<workspace-host>` identifica a janela; o app pode
+// selecionar pra qual enviar via /relay/clients + targetLabel em /relay/prompt.
 app.get('/relay/poll', auth.requireAuth, (req, res) => {
     res.setTimeout(0); // desabilita timeout do express pra long-poll
+
+    const rawLabel = typeof req.query.label === 'string' ? req.query.label.trim() : '';
+    const label = (rawLabel || 'default').slice(0, 200);
 
     let done = false;
 
     const waiter = {
+        label,
         resolve: (text) => {
             if (done) return;
             done = true;
@@ -753,9 +759,21 @@ app.get('/relay/poll', auth.requireAuth, (req, res) => {
     addRelayWaiter(req.user.id, waiter);
 });
 
-// POST /relay/prompt — app envia prompt → servidor acorda a extensão
+// GET /relay/clients — lista janelas conectadas (label + count)
+app.get('/relay/clients', auth.requireAuth, (req, res) => {
+    const list = relayWaiters.get(req.user.id) || [];
+    const counts = new Map();
+    for (const w of list) counts.set(w.label, (counts.get(w.label) || 0) + 1);
+    const clients = [];
+    for (const [label, count] of counts) clients.push({ label, count });
+    res.json({ ok: true, clients });
+});
+
+// POST /relay/prompt — app envia prompt → servidor acorda a extensão.
+// Aceita { text, targetLabel? }. Sem targetLabel: broadcast (legado).
+// Com targetLabel: só waiters com label correspondente; 503 se nenhum bater.
 app.post('/relay/prompt', auth.requireAuth, (req, res) => {
-    const { text } = req.body || {};
+    const { text, targetLabel } = req.body || {};
     if (!text || typeof text !== 'string' || !text.trim()) {
         return res.status(400).json({ error: 'text obrigatório' });
     }
@@ -766,10 +784,20 @@ app.post('/relay/prompt', auth.requireAuth, (req, res) => {
     if (waiters.length === 0) {
         return res.status(503).json({ error: 'extensão não conectada', notReady: true });
     }
-    const snapshot = [...waiters];
+    let recipients = waiters;
+    if (typeof targetLabel === 'string' && targetLabel) {
+        recipients = waiters.filter(w => w.label === targetLabel);
+        if (recipients.length === 0) {
+            return res.status(503).json({
+                error: `nenhuma extensão conectada com label "${targetLabel}"`,
+                notReady: true
+            });
+        }
+    }
+    const snapshot = [...recipients];
     for (const w of snapshot) w.resolve(text.trim());
-    console.log(`[RELAY] prompt entregue para ${snapshot.length} waiter(s) (${req.user.email})`);
-    res.json({ ok: true, delivered: snapshot.length });
+    console.log(`[RELAY] prompt entregue para ${snapshot.length} waiter(s) (${req.user.email})${targetLabel ? ` [label=${targetLabel}]` : ''}`);
+    res.json({ ok: true, delivered: snapshot.length, targetLabel: targetLabel || null });
 });
 
 // ---------- Health ----------

@@ -9,6 +9,9 @@ export async function show() {
     panel.className = 'config-panel';
     document.body.appendChild(panel);
     await render(panel, function close() {
+        // Sempre que o config fecha, pede pro home re-checar status do relay
+        // (cobrir caso de o estado da extensão ter mudado durante a visita).
+        window.dispatchEvent(new CustomEvent('relayConfigChanged'));
         panel.classList.add('config-panel-exit');
         panel.addEventListener('animationend', function () { panel.remove(); }, { once: true });
     });
@@ -302,7 +305,10 @@ async function render(container, onClose) {
                     method: 'POST',
                     body: { enabled: !status.data.app_enabled }
                 });
-                if (res.ok) await loadRelayStatus();
+                if (res.ok) {
+                    await loadRelayStatus();
+                    window.dispatchEvent(new CustomEvent('relayConfigChanged'));
+                }
             } catch (e) { /* offline ok */ } finally {
                 relayBtn.disabled = false;
             }

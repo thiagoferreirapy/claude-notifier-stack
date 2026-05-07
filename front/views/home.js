@@ -1,6 +1,6 @@
 import {
     api, getPref, setPref, removePref,
-    TOKEN_KEY, REFRESH_KEY, USER_KEY, SERVER_URL_KEY, SERVER_URL,
+    TOKEN_KEY, REFRESH_KEY, USER_KEY, SERVER_URL_KEY, SERVER_URL, RELAY_TARGET_LABEL_KEY,
     PushNotifications, ClaudeNotification, isNative, platform,
     escapeHtml, showConfirmModal, tryRefreshJwt
 } from '../lib.js';
@@ -13,6 +13,7 @@ var _nativeActionListenerRegistered = false;
 var _processedActionKeys            = new Set();
 var _eventSource                    = null;
 var _activeTimers                   = [];
+var _pendingRelayPrompt             = null;  // { sentAt, statusEl, containerEl, awaitingFirstEvent }
 
 // ── Module-level UI helpers (use document.getElementById, null-safe) ──────────
 
@@ -215,6 +216,23 @@ function logEvent(event) {
     while (list.children.length > 20) list.removeChild(list.lastChild);
     var lastEventEl = document.getElementById('lastEvent');
     if (lastEventEl) lastEventEl.textContent = 'Último evento às ' + time;
+
+    // Atualiza estado do "último envio" do relay quando o Claude reage.
+    if (_pendingRelayPrompt && _pendingRelayPrompt.statusEl) {
+        if (event.type === 'claude-stopped') {
+            _pendingRelayPrompt.statusEl.textContent = 'Claude respondeu ✓';
+            if (_pendingRelayPrompt.containerEl) {
+                _pendingRelayPrompt.containerEl.className = 'relay-last-sent relay-last-done';
+            }
+            _pendingRelayPrompt = null;
+        } else if (_pendingRelayPrompt.awaitingFirstEvent) {
+            _pendingRelayPrompt.awaitingFirstEvent = false;
+            _pendingRelayPrompt.statusEl.textContent = 'Claude está processando…';
+            if (_pendingRelayPrompt.containerEl) {
+                _pendingRelayPrompt.containerEl.className = 'relay-last-sent relay-last-processing';
+            }
+        }
+    }
 }
 
 // ── Native action handling ────────────────────────────────────────────────────
@@ -447,10 +465,23 @@ export async function render(container, params) {
                 '<span class="dot" id="relayDot"></span>' +
                 '<span id="relayStatusText" style="font-size:13px;color:var(--text-dim)">Verificando…</span>' +
             '</div>' +
+            '<div id="relayTargetRow" class="relay-target-row" style="display:none">' +
+                '<label for="relayTargetSelect">Janela:</label>' +
+                '<select id="relayTargetSelect"></select>' +
+                '<button id="relayRefreshBtn" type="button" class="relay-refresh-btn" title="Recarregar janelas">↻</button>' +
+            '</div>' +
             '<textarea id="relayInput" class="relay-input" placeholder="Digite um prompt para o Claude Code no PC…" rows="3"></textarea>' +
             '<p id="relayFeedback" class="relay-feedback" hidden></p>' +
             '<div class="actions">' +
                 '<button id="relaySendBtn" class="primary" disabled>Enviar para Claude</button>' +
+            '</div>' +
+            '<div id="relayLastSent" class="relay-last-sent" hidden>' +
+                '<div class="relay-last-meta">' +
+                    '<time id="relayLastTime"></time>' +
+                    '<span class="relay-last-sep">•</span>' +
+                    '<span id="relayLastStatus" class="relay-last-status">Enviando…</span>' +
+                '</div>' +
+                '<div id="relayLastText" class="relay-last-text"></div>' +
             '</div>' +
         '</section>';
 
@@ -489,6 +520,34 @@ export async function render(container, params) {
     await setPref(SERVER_URL_KEY, SERVER_URL);
 
     // Relay card
+    async function refreshRelayClients() {
+        var targetRow = document.getElementById('relayTargetRow');
+        var select = document.getElementById('relayTargetSelect');
+        if (!targetRow || !select) return [];
+        try {
+            var r = await api('/relay/clients');
+            if (!r.ok || !Array.isArray(r.data.clients)) return [];
+            var clients = r.data.clients;
+            if (clients.length === 0) {
+                targetRow.style.display = 'none';
+                select.innerHTML = '';
+                return clients;
+            }
+            // 1+ janelas: mostra dropdown e popula
+            var saved = await getPref(RELAY_TARGET_LABEL_KEY);
+            var savedAvailable = saved && clients.some(function(c) { return c.label === saved; });
+            select.innerHTML = clients.map(function(c) {
+                var sel = (savedAvailable ? c.label === saved : c === clients[0]) ? ' selected' : '';
+                var suffix = c.count > 1 ? ' (' + c.count + ')' : '';
+                return '<option value="' + escapeHtml(c.label) + '"' + sel + '>' + escapeHtml(c.label) + suffix + '</option>';
+            }).join('');
+            targetRow.style.display = '';
+            // Se nada salvo, persiste o primeiro pra ficar consistente
+            if (!savedAvailable) await setPref(RELAY_TARGET_LABEL_KEY, select.value);
+            return clients;
+        } catch(e) { return []; }
+    }
+
     async function initRelayCard() {
         var card = document.getElementById('relayCard');
         var dot = document.getElementById('relayDot');
@@ -496,6 +555,8 @@ export async function render(container, params) {
         var input = document.getElementById('relayInput');
         var sendBtn = document.getElementById('relaySendBtn');
         var feedback = document.getElementById('relayFeedback');
+        var select = document.getElementById('relayTargetSelect');
+        var refreshBtn = document.getElementById('relayRefreshBtn');
         if (!card) return;
 
         try {
@@ -506,42 +567,93 @@ export async function render(container, params) {
             var ready = rs.data.extension_connected;
             if (dot) dot.className = 'dot' + (ready ? ' on' : '');
             if (statusText) statusText.textContent = ready ? 'Extensão conectada' : 'Extensão não conectada — habilite o relay na extensão VS Code';
-            if (sendBtn) sendBtn.disabled = !ready;
+            if (sendBtn) {
+                sendBtn.disabled = !ready;
+                sendBtn.dataset.ready = ready ? '1' : '0';
+            }
 
-            if (sendBtn && input && feedback) {
+            await refreshRelayClients();
+
+            if (select && !select.dataset.bound) {
+                select.dataset.bound = '1';
+                select.addEventListener('change', async function() {
+                    if (select.value) await setPref(RELAY_TARGET_LABEL_KEY, select.value);
+                });
+            }
+            if (refreshBtn && !refreshBtn.dataset.bound) {
+                refreshBtn.dataset.bound = '1';
+                refreshBtn.addEventListener('click', async function() {
+                    refreshBtn.disabled = true;
+                    try { await refreshRelayClients(); }
+                    finally { refreshBtn.disabled = false; }
+                });
+            }
+
+            if (sendBtn && input && feedback && !sendBtn.dataset.bound) {
+                sendBtn.dataset.bound = '1';
                 sendBtn.addEventListener('click', async function() {
                     var text = input.value.trim();
                     if (!text) return;
                     sendBtn.disabled = true;
                     feedback.hidden = true;
+
+                    var lastSent = document.getElementById('relayLastSent');
+                    var lastTime = document.getElementById('relayLastTime');
+                    var lastStatus = document.getElementById('relayLastStatus');
+                    var lastText = document.getElementById('relayLastText');
+                    var preview = text.length > 140 ? text.slice(0, 139) + '…' : text;
+                    var nowStr = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+                    if (lastSent) {
+                        lastSent.hidden = false;
+                        lastSent.className = 'relay-last-sent relay-last-sending';
+                        if (lastTime)   lastTime.textContent   = nowStr;
+                        if (lastStatus) lastStatus.textContent = 'Enviando…';
+                        if (lastText)   lastText.textContent   = preview;
+                    }
+
                     try {
-                        var r = await api('/relay/prompt', { method: 'POST', body: { text: text } });
+                        var selectEl = document.getElementById('relayTargetSelect');
+                        var targetRowEl = document.getElementById('relayTargetRow');
+                        var targetLabel = (selectEl && targetRowEl && targetRowEl.style.display !== 'none' && selectEl.value)
+                            ? selectEl.value
+                            : undefined;
+                        var bodyToSend = targetLabel ? { text: text, targetLabel: targetLabel } : { text: text };
+                        var r = await api('/relay/prompt', { method: 'POST', body: bodyToSend });
                         if (r.ok && r.data.ok) {
                             input.value = '';
-                            feedback.textContent = 'Prompt enviado!';
-                            feedback.className = 'relay-feedback relay-feedback-ok';
-                            feedback.hidden = false;
-                            setTimeout(function() { feedback.hidden = true; }, 3000);
+                            if (lastSent)   lastSent.className   = 'relay-last-sent relay-last-delivered';
+                            if (lastStatus) lastStatus.textContent = 'Entregue ao Claude — aguardando resposta…';
+                            _pendingRelayPrompt = {
+                                sentAt: Date.now(),
+                                statusEl: lastStatus,
+                                containerEl: lastSent,
+                                awaitingFirstEvent: true
+                            };
+                            // Auto-cleanup após 5 min se nenhum evento chegar
+                            setTimeout(function() {
+                                if (_pendingRelayPrompt && Date.now() - _pendingRelayPrompt.sentAt >= 5 * 60 * 1000) {
+                                    _pendingRelayPrompt = null;
+                                }
+                            }, 5 * 60 * 1000 + 100);
                         } else {
                             var errMsg = r.data.error || 'Erro ao enviar';
-                            feedback.textContent = errMsg;
-                            feedback.className = 'relay-feedback relay-feedback-err';
-                            feedback.hidden = false;
-                            setTimeout(function() { feedback.hidden = true; }, 4000);
+                            if (lastSent)   lastSent.className   = 'relay-last-sent relay-last-error';
+                            if (lastStatus) lastStatus.textContent = errMsg;
+                            _pendingRelayPrompt = null;
                         }
                     } catch(e) {
-                        feedback.textContent = 'Falha de rede';
-                        feedback.className = 'relay-feedback relay-feedback-err';
-                        feedback.hidden = false;
-                        setTimeout(function() { feedback.hidden = true; }, 4000);
+                        if (lastSent)   lastSent.className   = 'relay-last-sent relay-last-error';
+                        if (lastStatus) lastStatus.textContent = 'Falha de rede';
+                        _pendingRelayPrompt = null;
                     } finally {
-                        sendBtn.disabled = !ready;
+                        sendBtn.disabled = sendBtn.dataset.ready !== '1';
                     }
                 });
             }
         } catch(e) { /* offline: hide card */ }
     }
     initRelayCard();
+    window.addEventListener('relayConfigChanged', initRelayCard);
 
     if (isNative) {
         await registerForPush();
@@ -557,5 +669,6 @@ export async function render(container, params) {
         _activeTimers.forEach(function(fn) { try { fn(); } catch(e) {} });
         _activeTimers = [];
         if (_eventSource) { _eventSource.close(); _eventSource = null; }
+        window.removeEventListener('relayConfigChanged', initRelayCard);
     };
 }
