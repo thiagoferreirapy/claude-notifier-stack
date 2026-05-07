@@ -70,7 +70,12 @@ function handleRelayPrompt(text: string): void {
     // Sem terminal Claude: ignora — outra janela do VS Code (que tenha) deve tratar.
     if (!target) return;
     target.show(true);
-    target.sendText(text, true);
+    // Separa paste do submit pra evitar que o Claude (TUI raw stdin) engula o
+    // Enter junto com o texto. Manda só o texto primeiro, depois \r após 100ms.
+    target.sendText(text, false);
+    setTimeout(() => {
+        try { target.sendText('\r', false); } catch { /* terminal fechou */ }
+    }, 100);
     vscode.window.setStatusBarMessage(`[Relay] Prompt enviado para "${target.name}"`, 4000);
 }
 
