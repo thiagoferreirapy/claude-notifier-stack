@@ -33,7 +33,9 @@ const {
     addAllowedTool,
     removeAllowedTool,
     listAllowedTools,
-    isToolAllowed
+    isToolAllowed,
+    isRelayAppEnabled,
+    setRelayApp
 } = require('./db');
 const auth = require('./auth');
 
@@ -416,14 +418,14 @@ app.post('/claude-pretool', requireHookToken, async (req, res) => {
     // (que é o que `{}` causava em Bash sem allowlist específica).
     const timer = setTimeout(() => {
         if (pendingDecisions.has(id)) {
-            console.log(`[PRETOOL] timeout id=${id} — devolvendo "ask" (CLI assume)`);
+            console.log(`[PRETOOL] timeout id=${id} — devolvendo "ask" (CLI/IDE decide)`);
             pendingDecisions.delete(id);
             try {
                 res.json({
                     hookSpecificOutput: {
                         hookEventName: 'PreToolUse',
                         permissionDecision: 'ask',
-                        permissionDecisionReason: 'App não respondeu a tempo — pergunta na CLI'
+                        permissionDecisionReason: 'App não respondeu a tempo — aguardando decisão na CLI/IDE'
                     }
                 });
             } catch { /* já fechou */ }
@@ -672,6 +674,102 @@ app.post('/claude-stopped', requireHookToken, async (req, res) => {
         sse: { delivered: sseDelivered, connected: clients.size },
         fcm: { delivered: fcmDelivered, failed: fcmFailed, registered: fcmRegistered }
     });
+});
+
+// ---------- Relay reverso (long-poll) ----------
+// Extensão VS Code mantém uma conexão aberta em GET /relay/poll.
+// App envia prompt via POST /relay/prompt → servidor acorda a extensão.
+// Só funciona quando o usuário habilitou relay no app (DB flag).
+
+// Map<userId, Array<{ resolve: (text: string) => void, done: boolean }>>
+const relayWaiters = new Map();
+const RELAY_POLL_TIMEOUT_MS = 30_000;
+
+function addRelayWaiter(userId, waiter) {
+    let list = relayWaiters.get(userId);
+    if (!list) { list = []; relayWaiters.set(userId, list); }
+    list.push(waiter);
+}
+
+function removeRelayWaiter(userId, waiter) {
+    const list = relayWaiters.get(userId);
+    if (!list) return;
+    const idx = list.indexOf(waiter);
+    if (idx >= 0) list.splice(idx, 1);
+    if (list.length === 0) relayWaiters.delete(userId);
+}
+
+// GET /relay/status — retorna estado atual do relay para o usuário
+app.get('/relay/status', auth.requireAuth, (req, res) => {
+    const appEnabled = isRelayAppEnabled(req.user.id);
+    const extensionConnected = (relayWaiters.get(req.user.id) || []).length > 0;
+    res.json({ ok: true, app_enabled: appEnabled, extension_connected: extensionConnected });
+});
+
+// POST /relay/toggle — app habilita/desabilita relay no lado app
+app.post('/relay/toggle', auth.requireAuth, (req, res) => {
+    const { enabled } = req.body || {};
+    if (typeof enabled !== 'boolean') {
+        return res.status(400).json({ error: 'enabled deve ser boolean' });
+    }
+    setRelayApp(req.user.id, enabled);
+    console.log(`[RELAY] app relay ${enabled ? 'ON' : 'OFF'} para ${req.user.email}`);
+    const extensionConnected = (relayWaiters.get(req.user.id) || []).length > 0;
+    res.json({ ok: true, app_enabled: enabled, extension_connected: extensionConnected });
+});
+
+// GET /relay/poll — extensão VS Code mantém esta conexão aberta (long-poll)
+// Quando um prompt chega via /relay/prompt, a resposta é enviada aqui.
+// Timeout de 30s: extensão recebe 204 e poll imediatamente de novo.
+app.get('/relay/poll', auth.requireAuth, (req, res) => {
+    res.setTimeout(0); // desabilita timeout do express pra long-poll
+
+    let done = false;
+
+    const waiter = {
+        resolve: (text) => {
+            if (done) return;
+            done = true;
+            removeRelayWaiter(req.user.id, waiter);
+            clearTimeout(timer);
+            try { res.json({ type: 'prompt', text }); } catch { /* client gone */ }
+        }
+    };
+
+    const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        removeRelayWaiter(req.user.id, waiter);
+        try { res.status(204).end(); } catch { /* client gone */ }
+    }, RELAY_POLL_TIMEOUT_MS);
+
+    req.on('close', () => {
+        if (done) return;
+        done = true;
+        removeRelayWaiter(req.user.id, waiter);
+        clearTimeout(timer);
+    });
+
+    addRelayWaiter(req.user.id, waiter);
+});
+
+// POST /relay/prompt — app envia prompt → servidor acorda a extensão
+app.post('/relay/prompt', auth.requireAuth, (req, res) => {
+    const { text } = req.body || {};
+    if (!text || typeof text !== 'string' || !text.trim()) {
+        return res.status(400).json({ error: 'text obrigatório' });
+    }
+    if (!isRelayAppEnabled(req.user.id)) {
+        return res.status(403).json({ error: 'relay não habilitado no app' });
+    }
+    const waiters = relayWaiters.get(req.user.id) || [];
+    if (waiters.length === 0) {
+        return res.status(503).json({ error: 'extensão não conectada', notReady: true });
+    }
+    const snapshot = [...waiters];
+    for (const w of snapshot) w.resolve(text.trim());
+    console.log(`[RELAY] prompt entregue para ${snapshot.length} waiter(s) (${req.user.email})`);
+    res.json({ ok: true, delivered: snapshot.length });
 });
 
 // ---------- Health ----------

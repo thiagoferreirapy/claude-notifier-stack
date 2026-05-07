@@ -61,6 +61,7 @@ ensureColumn('token_version', "INTEGER NOT NULL DEFAULT 0");
 ensureColumn('failed_login_count', "INTEGER NOT NULL DEFAULT 0");
 ensureColumn('locked_until', 'TEXT');
 ensureColumn('last_login_at', 'TEXT');
+ensureColumn('relay_enabled_app', 'INTEGER NOT NULL DEFAULT 0');
 
 db.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS idx_usuarios_hook_token
@@ -175,7 +176,9 @@ const stmts = {
     addAllowedTool: db.prepare(`INSERT OR IGNORE INTO allowed_tools (user_id, tool_name) VALUES (?, ?)`),
     removeAllowedTool: db.prepare(`DELETE FROM allowed_tools WHERE user_id = ? AND tool_name = ?`),
     listAllowedTools: db.prepare(`SELECT tool_name FROM allowed_tools WHERE user_id = ? ORDER BY tool_name`),
-    isToolAllowed: db.prepare(`SELECT 1 FROM allowed_tools WHERE user_id = ? AND tool_name = ? LIMIT 1`)
+    isToolAllowed: db.prepare(`SELECT 1 FROM allowed_tools WHERE user_id = ? AND tool_name = ? LIMIT 1`),
+    getRelayApp: db.prepare(`SELECT relay_enabled_app FROM usuarios WHERE id = ?`),
+    setRelayApp: db.prepare(`UPDATE usuarios SET relay_enabled_app = ? WHERE id = ?`)
 };
 
 function createUser({ nome, sobrenome, email, senhaHash }) {
@@ -271,6 +274,15 @@ function isToolAllowed(userId, toolName) {
     return !!stmts.isToolAllowed.get(userId, toolName);
 }
 
+function isRelayAppEnabled(userId) {
+    const row = stmts.getRelayApp.get(userId);
+    return !!(row && row.relay_enabled_app);
+}
+
+function setRelayApp(userId, enabled) {
+    stmts.setRelayApp.run(enabled ? 1 : 0, userId);
+}
+
 module.exports = {
     db,
     createUser,
@@ -295,5 +307,7 @@ module.exports = {
     addAllowedTool,
     removeAllowedTool,
     listAllowedTools,
-    isToolAllowed
+    isToolAllowed,
+    isRelayAppEnabled,
+    setRelayApp
 };

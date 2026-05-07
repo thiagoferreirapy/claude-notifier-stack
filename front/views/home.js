@@ -146,6 +146,7 @@ function logEvent(event) {
             expireTimer = setTimeout(function() {
                 clearTimers();
                 disableAll();
+                if (closeAlwaysModal) { closeAlwaysModal(); closeAlwaysModal = null; }
                 li.classList.add('event-permission-expired');
                 if (reasonEl) reasonEl.textContent = 'expirou';
                 statusEl.hidden = false;
@@ -153,16 +154,18 @@ function logEvent(event) {
             }, remainingMs);
         }
 
+        var closeAlwaysModal = null;
+
         li.querySelectorAll('.perm-btn').forEach(function(btn) {
             btn.addEventListener('click', async function() {
                 var action = btn.getAttribute('data-action');
                 if (!decisionId) return;
                 if (action === 'always') {
-                    showConfirmModal({
+                    closeAlwaysModal = showConfirmModal({
                         title: 'Aprovar sempre?',
                         body: '<strong>' + escapeHtml(toolName) + '</strong> será aprovada automaticamente em todas as próximas solicitações.',
                         confirmLabel: 'Aprovar sempre',
-                        onConfirm: function() { sendDecide(btn, 'approve', true); }
+                        onConfirm: function() { closeAlwaysModal = null; sendDecide(btn, 'approve', true); }
                     });
                     return;
                 }
@@ -186,21 +189,20 @@ function logEvent(event) {
                 (hasBody ? '<span class="expand-icon" aria-hidden="true">▾</span>' : '') +
             '</div>' +
             (preview ? '<div class="event-preview">' + escapeHtml(preview) + '</div>' : '') +
-            (hasBody  ? '<pre class="event-body" style="display:none">' + escapeHtml(text) + '</pre>' : '');
+            (hasBody  ? '<div class="event-body-wrap"><pre class="event-body">' + escapeHtml(text) + '</pre></div>' : '');
 
         if (hasBody) {
             li.classList.add('event-expandable');
             li.setAttribute('role', 'button');
             li.setAttribute('aria-expanded', 'false');
             li.tabIndex = 0;
-            var icon   = li.querySelector('.expand-icon');
-            var bodyEl = li.querySelector('.event-body');
+            var icon     = li.querySelector('.expand-icon');
+            var bodyWrap = li.querySelector('.event-body-wrap');
             var toggle = function() {
                 var expanded = li.getAttribute('aria-expanded') === 'true';
                 li.setAttribute('aria-expanded', String(!expanded));
                 li.classList.toggle('expanded', !expanded);
-                if (icon) icon.textContent = expanded ? '▾' : '▴';
-                bodyEl.style.display = expanded ? 'none' : 'block';
+                bodyWrap.classList.toggle('open', !expanded);
             };
             li.addEventListener('click', toggle);
             li.addEventListener('keydown', function(e) {
@@ -438,13 +440,23 @@ export async function render(container, params) {
             '<ul id="eventList" class="event-list">' +
                 '<li class="empty">Nada por aqui ainda…</li>' +
             '</ul>' +
+        '</section>' +
+        '<section class="card" id="relayCard" style="display:none">' +
+            '<h2>Relay de Prompts</h2>' +
+            '<div class="status-row" style="margin-bottom:12px">' +
+                '<span class="dot" id="relayDot"></span>' +
+                '<span id="relayStatusText" style="font-size:13px;color:var(--text-dim)">Verificando…</span>' +
+            '</div>' +
+            '<textarea id="relayInput" class="relay-input" placeholder="Digite um prompt para o Claude Code no PC…" rows="3"></textarea>' +
+            '<p id="relayFeedback" class="relay-feedback" hidden></p>' +
+            '<div class="actions">' +
+                '<button id="relaySendBtn" class="primary" disabled>Enviar para Claude</button>' +
+            '</div>' +
         '</section>';
 
     container.querySelector('#configBtn').addEventListener('click', async function() {
-        container.style.transition = 'opacity 0.22s ease';
-        container.style.opacity = '0';
-        await new Promise(function(r) { setTimeout(r, 220); });
-        navigate('config');
+        var mod = await import('./config.js');
+        mod.show();
     });
 
     container.querySelector('#logoutBtn').addEventListener('click', async function() {
@@ -475,6 +487,61 @@ export async function render(container, params) {
     }
 
     await setPref(SERVER_URL_KEY, SERVER_URL);
+
+    // Relay card
+    async function initRelayCard() {
+        var card = document.getElementById('relayCard');
+        var dot = document.getElementById('relayDot');
+        var statusText = document.getElementById('relayStatusText');
+        var input = document.getElementById('relayInput');
+        var sendBtn = document.getElementById('relaySendBtn');
+        var feedback = document.getElementById('relayFeedback');
+        if (!card) return;
+
+        try {
+            var rs = await api('/relay/status');
+            if (!rs.ok || !rs.data.app_enabled) { card.style.display = 'none'; return; }
+            card.style.display = '';
+
+            var ready = rs.data.extension_connected;
+            if (dot) dot.className = 'dot' + (ready ? ' on' : '');
+            if (statusText) statusText.textContent = ready ? 'Extensão conectada' : 'Extensão não conectada — habilite o relay na extensão VS Code';
+            if (sendBtn) sendBtn.disabled = !ready;
+
+            if (sendBtn && input && feedback) {
+                sendBtn.addEventListener('click', async function() {
+                    var text = input.value.trim();
+                    if (!text) return;
+                    sendBtn.disabled = true;
+                    feedback.hidden = true;
+                    try {
+                        var r = await api('/relay/prompt', { method: 'POST', body: { text: text } });
+                        if (r.ok && r.data.ok) {
+                            input.value = '';
+                            feedback.textContent = 'Prompt enviado!';
+                            feedback.className = 'relay-feedback relay-feedback-ok';
+                            feedback.hidden = false;
+                            setTimeout(function() { feedback.hidden = true; }, 3000);
+                        } else {
+                            var errMsg = r.data.error || 'Erro ao enviar';
+                            feedback.textContent = errMsg;
+                            feedback.className = 'relay-feedback relay-feedback-err';
+                            feedback.hidden = false;
+                            setTimeout(function() { feedback.hidden = true; }, 4000);
+                        }
+                    } catch(e) {
+                        feedback.textContent = 'Falha de rede';
+                        feedback.className = 'relay-feedback relay-feedback-err';
+                        feedback.hidden = false;
+                        setTimeout(function() { feedback.hidden = true; }, 4000);
+                    } finally {
+                        sendBtn.disabled = !ready;
+                    }
+                });
+            }
+        } catch(e) { /* offline: hide card */ }
+    }
+    initRelayCard();
 
     if (isNative) {
         await registerForPush();

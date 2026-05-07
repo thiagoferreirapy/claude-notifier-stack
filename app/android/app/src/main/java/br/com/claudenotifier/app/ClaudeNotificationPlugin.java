@@ -26,7 +26,8 @@ import java.util.Map;
 @CapacitorPlugin(name = "ClaudeNotification")
 public class ClaudeNotificationPlugin extends Plugin {
 
-    private static final String CHANNEL_ID = "claude_notif_v1";
+    // v2: canal recriado com som customizado (alterar ID força nova criação)
+    private static final String CHANNEL_ID = "claude_notif_v2";
     private static final String CHANNEL_NAME = "Claude Notifier";
 
     public static final String ACTION_TAP = "TAP";
@@ -61,8 +62,10 @@ public class ClaudeNotificationPlugin extends Plugin {
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .setUsage(AudioAttributes.USAGE_NOTIFICATION)
                 .build();
-        Uri defaultSound = android.provider.Settings.System.DEFAULT_NOTIFICATION_URI;
-        channel.setSound(defaultSound, attrs);
+        Uri customSound = Uri.parse(
+                ContentResolver.SCHEME_ANDROID_RESOURCE + "://"
+                + context.getPackageName() + "/" + R.raw.notificacao);
+        channel.setSound(customSound, attrs);
 
         nm.createNotificationChannel(channel);
     }
@@ -221,8 +224,11 @@ public class ClaudeNotificationPlugin extends Plugin {
                 .setAutoCancel(true);
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-            Uri defaultSound = android.provider.Settings.System.DEFAULT_NOTIFICATION_URI;
-            builder.setSound(defaultSound);
+            // API < 26: canal não existe, seta som direto no builder
+            Uri customSound = Uri.parse(
+                    ContentResolver.SCHEME_ANDROID_RESOURCE + "://"
+                    + context.getPackageName() + "/" + R.raw.notificacao);
+            builder.setSound(customSound);
             builder.setDefaults(NotificationCompat.DEFAULT_VIBRATE);
         }
 

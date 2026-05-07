@@ -1,4 +1,4 @@
-import { api, setPref, TOKEN_KEY, REFRESH_KEY, USER_KEY } from '../lib.js';
+import { api, setPref, TOKEN_KEY, REFRESH_KEY, USER_KEY, addPasswordToggle } from '../lib.js';
 import { navigate } from '../routes.js';
 
 export async function render(container, params) {
@@ -12,24 +12,25 @@ export async function render(container, params) {
         '<section id="secLogin" class="card">' +
             '<h2>Entrar</h2>' +
             '<label><span>Email</span>' +
-                '<input id="loginEmail" type="email" autocomplete="email" autocapitalize="off" autocorrect="off" spellcheck="false" />' +
+                '<input id="loginEmail" type="email" autocomplete="email" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="seu@email.com" />' +
             '</label>' +
             '<label><span>Senha</span>' +
-                '<input id="loginSenha" type="password" autocomplete="current-password" />' +
+                '<input id="loginSenha" type="password" autocomplete="current-password" placeholder="sua senha" />' +
             '</label>' +
+            '<p id="loginCredError" class="input-field-error" hidden></p>' +
             '<p id="loginError" class="form-error" hidden></p>' +
             '<div class="actions"><button id="loginBtn" class="primary">Entrar</button></div>' +
             '<p class="form-link">Não tem conta? <a href="#" id="goToRegister">Cadastre-se</a></p>' +
         '</section>' +
         '<section id="secRegister" class="card" hidden>' +
             '<h2>Cadastro</h2>' +
-            '<label><span>Nome</span><input id="regNome" type="text" autocomplete="given-name" /></label>' +
-            '<label><span>Sobrenome</span><input id="regSobrenome" type="text" autocomplete="family-name" /></label>' +
+            '<label><span>Nome</span><input id="regNome" type="text" autocomplete="given-name" placeholder="João" /></label>' +
+            '<label><span>Sobrenome</span><input id="regSobrenome" type="text" autocomplete="family-name" placeholder="Silva" /></label>' +
             '<label><span>Email</span>' +
-                '<input id="regEmail" type="email" autocomplete="email" autocapitalize="off" autocorrect="off" spellcheck="false" />' +
+                '<input id="regEmail" type="email" autocomplete="email" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="seu@email.com" />' +
             '</label>' +
-            '<label><span>Senha</span><input id="regSenha" type="password" autocomplete="new-password" /></label>' +
-            '<label><span>Confirmar senha</span><input id="regConfirmar" type="password" autocomplete="new-password" /></label>' +
+            '<label><span>Senha</span><input id="regSenha" type="password" autocomplete="new-password" placeholder="mínimo 8 caracteres" /></label>' +
+            '<label><span>Confirmar senha</span><input id="regConfirmar" type="password" autocomplete="new-password" placeholder="repita a senha" /></label>' +
             '<p id="registerError" class="form-error" hidden></p>' +
             '<div class="actions"><button id="registerBtn" class="primary">Cadastrar</button></div>' +
             '<p class="form-link">Já tem conta? <a href="#" id="goToLogin">Entrar</a></p>' +
@@ -56,15 +57,32 @@ export async function render(container, params) {
         q('registerError').hidden = true;
     }
 
+    function clearLoginCredError() {
+        q('loginEmail').classList.remove('input-error');
+        q('loginSenha').classList.remove('input-error');
+        q('loginCredError').hidden = true;
+    }
+
     async function doLogin() {
         q('loginError').hidden = true;
+        clearLoginCredError();
         var email = q('loginEmail').value.trim();
         var senha = q('loginSenha').value;
         if (!email || !senha) { showError('loginError', 'Preencha email e senha'); return; }
         q('loginBtn').disabled = true;
         try {
             var r = await api('/auth/login', { method: 'POST', body: { email: email, senha: senha }, auth: false });
-            if (!r.ok || !r.data.ok) { showError('loginError', r.data.error || 'Erro ao logar'); return; }
+            if (!r.ok || !r.data.ok) {
+                if ((r.data.error || '').includes('credenciais')) {
+                    q('loginEmail').classList.add('input-error');
+                    q('loginSenha').classList.add('input-error');
+                    q('loginCredError').textContent = 'Usuário ou senha incorretos';
+                    q('loginCredError').hidden = false;
+                } else {
+                    showError('loginError', r.data.error || 'Erro ao logar');
+                }
+                return;
+            }
             await setPref(TOKEN_KEY, r.data.token);
             if (r.data.refreshToken) await setPref(REFRESH_KEY, r.data.refreshToken);
             await setPref(USER_KEY, JSON.stringify(r.data.user));
@@ -110,6 +128,11 @@ export async function render(container, params) {
         }
     }
 
+    // Password toggles
+    ['loginSenha', 'regSenha', 'regConfirmar'].forEach(function(id) {
+        var el = q(id); if (el) addPasswordToggle(el);
+    });
+
     q('loginBtn').addEventListener('click', doLogin);
     q('registerBtn').addEventListener('click', doRegister);
 
@@ -118,6 +141,7 @@ export async function render(container, params) {
 
     ['loginEmail', 'loginSenha'].forEach(function(id) {
         q(id).addEventListener('keydown', function(e) { if (e.key === 'Enter') doLogin(); });
+        q(id).addEventListener('input', clearLoginCredError);
     });
     ['regNome', 'regSobrenome', 'regEmail', 'regSenha', 'regConfirmar'].forEach(function(id) {
         q(id).addEventListener('keydown', function(e) { if (e.key === 'Enter') doRegister(); });

@@ -6,9 +6,14 @@ const STATE_HOOK_TOKEN = "claudeNotifier.hookToken";
 const STATE_USER_EMAIL = "claudeNotifier.userEmail";
 const STATE_REFRESH_TOKEN = "claudeNotifier.refreshToken";
 const STATE_ACCESS_TOKEN = "claudeNotifier.accessToken";
+const STATE_RELAY_ENABLED = "claudeNotifier.relayEnabled";
 
 let statusBarItem: vscode.StatusBarItem | undefined;
 let extensionContext: vscode.ExtensionContext;
+
+// Relay reverso
+let relayPollActive = false;
+let relayAbortController: AbortController | null = null;
 
 type LoginResponse = {
     ok?: boolean;
@@ -32,6 +37,118 @@ type HookTokenResponse = {
     hookToken?: string | null;
     rotated?: boolean;
 };
+
+function isRelayEnabled(): boolean {
+    return !!extensionContext.globalState.get<boolean>(STATE_RELAY_ENABLED);
+}
+
+function handleRelayPrompt(text: string): void {
+    const claudeTerminal = vscode.window.terminals.find((t) => /claude/i.test(t.name));
+    const target = claudeTerminal ?? vscode.window.activeTerminal;
+    if (target) {
+        target.show(true);
+        target.sendText(text, true);
+        vscode.window.setStatusBarMessage(`[Relay] Prompt enviado para "${target.name}"`, 4000);
+    } else {
+        vscode.env.clipboard.writeText(text).then(() => {
+            vscode.window.showInformationMessage(`[Relay] Prompt copiado — cole no Claude (Ctrl+V).`);
+        });
+    }
+}
+
+async function relayPollLoop(): Promise<void> {
+    relayPollActive = true;
+    const serverUrl = getServerUrl();
+    if (!serverUrl) { relayPollActive = false; return; }
+
+    while (relayPollActive && isRelayEnabled() && isLoggedIn()) {
+        relayAbortController = new AbortController();
+        // Server timeout is 30s; add 6s margin so we handle server-side timeout cleanly
+        const timeoutId = setTimeout(() => relayAbortController?.abort(), 36_000);
+        try {
+            const jwt = extensionContext.globalState.get<string>(STATE_ACCESS_TOKEN) || "";
+            const res = await fetch(`${serverUrl}/relay/poll`, {
+                headers: { Authorization: `Bearer ${jwt}` },
+                signal: relayAbortController.signal
+            });
+            clearTimeout(timeoutId);
+            relayAbortController = null;
+
+            if (res.status === 200) {
+                const data = (await res.json()) as { type?: string; text?: string };
+                if (data.type === "prompt" && data.text) handleRelayPrompt(data.text);
+                // poll again immediately
+            } else if (res.status === 204) {
+                // server timeout — poll again immediately
+            } else if (res.status === 401) {
+                const fresh = await tryRefreshAccessToken();
+                if (!fresh) { relayPollActive = false; break; }
+                // retry immediately with new token
+            } else if (res.status === 403) {
+                // server rejected (should not happen in normal flow)
+                console.warn("[claude-notifier] relay poll 403 — stopping");
+                relayPollActive = false;
+                break;
+            } else {
+                await new Promise((r) => setTimeout(r, 5000));
+            }
+        } catch (err: unknown) {
+            clearTimeout(timeoutId);
+            relayAbortController = null;
+            if (!relayPollActive) break;
+            const isAbort = err instanceof Error && err.name === "AbortError";
+            if (!isAbort) await new Promise((r) => setTimeout(r, 5000));
+            // AbortError: our manual abort or 36s timeout — continue
+        }
+    }
+
+    relayPollActive = false;
+    relayAbortController = null;
+}
+
+function startRelayPoll(): void {
+    if (relayPollActive) return;
+    if (!isLoggedIn() || !getServerUrl()) return;
+    relayPollLoop().catch((err) => console.error("[claude-notifier] relay loop error:", err));
+    refreshStatusBar();
+}
+
+function stopRelayPoll(notifyServer = true): void {
+    relayPollActive = false;
+    if (relayAbortController) { relayAbortController.abort(); relayAbortController = null; }
+    if (notifyServer && isLoggedIn()) {
+        // best-effort: fire and forget
+        authedPost("/relay/toggle", { enabled: false }).catch(() => { /* offline ok */ });
+    }
+    refreshStatusBar();
+}
+
+async function runToggleRelay(): Promise<void> {
+    if (!isLoggedIn()) {
+        vscode.window.showWarningMessage("Faça login antes de usar o relay de prompts.");
+        return;
+    }
+    const currentlyEnabled = isRelayEnabled();
+    if (currentlyEnabled) {
+        const confirm = await vscode.window.showWarningMessage(
+            "Relay de prompts está ATIVO. Desativar?",
+            "Desativar",
+            "Cancelar"
+        );
+        if (confirm !== "Desativar") return;
+        await extensionContext.globalState.update(STATE_RELAY_ENABLED, false);
+        stopRelayPoll(true);
+        vscode.window.showInformationMessage("Claude Notifier: Relay INATIVO.");
+    } else {
+        await extensionContext.globalState.update(STATE_RELAY_ENABLED, true);
+        await authedPost("/relay/toggle", { enabled: true }).catch(() => { /* offline ok */ });
+        startRelayPoll();
+        vscode.window.showInformationMessage(
+            "Claude Notifier: Relay ATIVO — aguardando prompts do celular."
+        );
+    }
+    refreshStatusBar();
+}
 
 function getServerUrl(): string {
     const cfg = vscode.workspace.getConfiguration(CONFIG_NAMESPACE);
@@ -70,10 +187,15 @@ function refreshStatusBar(): void {
         return;
     }
     const on = isEnabled();
-    statusBarItem.text = on ? "$(bell) Claude Notifier: ON" : "$(bell-slash) Claude Notifier: OFF";
+    const relay = isRelayEnabled();
+    const relayIcon = relay ? " $(arrow-both)" : "";
+    statusBarItem.text = on
+        ? `$(bell) Claude Notifier: ON${relayIcon}`
+        : `$(bell-slash) Claude Notifier: OFF`;
     const email = getUserEmail() || "?";
+    const relayNote = relay ? " · Relay ativo" : "";
     statusBarItem.tooltip = on
-        ? `Ativo (${email}) — clique para desligar`
+        ? `Ativo (${email})${relayNote} — clique para desligar`
         : `Inativo (${email}) — clique para ligar`;
     statusBarItem.backgroundColor = on
         ? new vscode.ThemeColor("statusBarItem.prominentBackground")
@@ -247,6 +369,7 @@ async function runLogin(): Promise<void> {
 }
 
 async function runLogout(): Promise<void> {
+    if (relayPollActive) stopRelayPoll(false); // token about to be revoked, skip server call
     if (isEnabled()) {
         try { disable(); } catch { /* ignora */ }
     }
@@ -338,6 +461,51 @@ async function runToggle(): Promise<void> {
     else await runEnable();
 }
 
+async function verifySessionOnStartup(): Promise<void> {
+    if (!isLoggedIn()) return;
+    const serverUrl = getServerUrl();
+    if (!serverUrl) return;
+
+    const refreshToken = extensionContext.globalState.get<string>(STATE_REFRESH_TOKEN);
+    if (!refreshToken) {
+        await clearSession();
+        promptReLogin();
+        return;
+    }
+
+    try {
+        const r = await postJson<RefreshResponse>(`${serverUrl}/auth/refresh`, { refreshToken });
+        if (r.status === 401 || r.status === 400 || r.status === 403 || !r.data.ok) {
+            if (relayPollActive) stopRelayPoll(false);
+            await clearSession();
+            promptReLogin();
+        } else if (r.status === 200 && r.data.ok && r.data.token) {
+            await extensionContext.globalState.update(STATE_ACCESS_TOKEN, r.data.token);
+            if (r.data.refreshToken) {
+                await extensionContext.globalState.update(STATE_REFRESH_TOKEN, r.data.refreshToken);
+            }
+        }
+        // qualquer outro status (500 etc.) mantém credenciais — pode ser problema temporário
+    } catch {
+        // erro de rede — mantém credenciais, servidor pode estar offline
+    }
+}
+
+async function clearSession(): Promise<void> {
+    await extensionContext.globalState.update(STATE_ACCESS_TOKEN, undefined);
+    await extensionContext.globalState.update(STATE_REFRESH_TOKEN, undefined);
+    await extensionContext.globalState.update(STATE_HOOK_TOKEN, undefined);
+    await extensionContext.globalState.update(STATE_USER_EMAIL, undefined);
+    refreshStatusBar();
+}
+
+function promptReLogin(): void {
+    vscode.window.showWarningMessage(
+        "Claude Notifier: sessão expirada — faça login novamente.",
+        "Login"
+    ).then((action) => { if (action === "Login") runLogin(); });
+}
+
 export function activate(context: vscode.ExtensionContext): void {
     extensionContext = context;
 
@@ -353,8 +521,16 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.commands.registerCommand("claudeNotifier.login", runLogin),
         vscode.commands.registerCommand("claudeNotifier.logout", runLogout),
         vscode.commands.registerCommand("claudeNotifier.rotateToken", runRotateToken),
-        vscode.commands.registerCommand("claudeNotifier.setServerUrl", runSetServerUrl)
+        vscode.commands.registerCommand("claudeNotifier.setServerUrl", runSetServerUrl),
+        vscode.commands.registerCommand("claudeNotifier.toggleRelay", runToggleRelay)
     );
+
+    // Verifica sessão ao iniciar e reconecta relay se tudo ok
+    verifySessionOnStartup().then(() => {
+        if (isRelayEnabled() && isLoggedIn()) {
+            startRelayPoll();
+        }
+    });
 
     context.subscriptions.push(
         vscode.workspace.onDidChangeConfiguration((e) => {
@@ -364,6 +540,7 @@ export function activate(context: vscode.ExtensionContext): void {
 }
 
 export function deactivate(): void {
+    if (relayPollActive) stopRelayPoll(false);
     if (statusBarItem) {
         statusBarItem.dispose();
         statusBarItem = undefined;
