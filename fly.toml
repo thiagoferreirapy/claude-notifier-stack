@@ -1,0 +1,38 @@
+# Claude Notifier — Fly.io config
+# Use `fly launch --no-deploy --copy-config` na primeira vez pra registrar o app,
+# depois `fly secrets set ...` e `fly deploy`.
+
+app = "claude-notifier"
+primary_region = "gru"  # São Paulo; mude pra região mais perto se preferir
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "3000"
+  NODE_ENV = "production"
+
+[http_service]
+  internal_port = 3000
+  force_https = true
+  # Importante: NÃO dormir. Long-poll do relay e SSE precisam de máquina viva.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [http_service.concurrency]
+    type = "connections"
+    hard_limit = 200
+    soft_limit = 150
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
+
+# Health check pro Fly saber se subiu certo
+[[http_service.checks]]
+  interval = "30s"
+  timeout = "5s"
+  grace_period = "10s"
+  method = "get"
+  path = "/health"

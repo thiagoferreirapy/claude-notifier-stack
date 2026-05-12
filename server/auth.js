@@ -88,7 +88,7 @@ async function issueRefreshToken(userId) {
     const raw = generateRefreshToken();
     const hash = hashRefreshToken(raw);
     const expiresAt = new Date(Date.now() + REFRESH_TOKEN_TTL_MS).toISOString();
-    insertRefreshToken(userId, hash, expiresAt);
+    await insertRefreshToken(userId, hash, expiresAt);
     return { raw, expiresAt };
 }
 
@@ -114,12 +114,12 @@ async function register({ nome, sobrenome, email, senha, confirmarSenha }) {
     if (passErr) return { error: passErr };
     if (senha !== confirmarSenha) return { error: 'senhas não conferem' };
 
-    if (findUserByEmail(email.toLowerCase().trim())) {
+    if (await findUserByEmail(email.toLowerCase().trim())) {
         return { error: 'email já cadastrado' };
     }
 
     const senhaHash = await bcrypt.hash(senha, BCRYPT_ROUNDS);
-    const { id: userId, hookToken } = createUser({
+    const { id: userId, hookToken } = await createUser({
         nome: nome.trim(),
         sobrenome: sobrenome.trim(),
         email: email.toLowerCase().trim(),
@@ -132,7 +132,7 @@ async function login({ email, senha }) {
     if (!isValidEmail(email)) return { error: 'credenciais inválidas' };
     if (typeof senha !== 'string' || !senha) return { error: 'credenciais inválidas' };
 
-    const user = findUserByEmail(email.toLowerCase().trim());
+    const user = await findUserByEmail(email.toLowerCase().trim());
     if (!user) {
         // Mesma mensagem pra anti-enumeração; faz bcrypt fake pra timing-equal
         await bcrypt.compare(senha, '$2b$12$fakehashfakehashfakehashfakehashfakehashfake');
@@ -150,23 +150,23 @@ async function login({ email, senha }) {
         const fails = (user.failed_login_count || 0) + 1;
         if (fails >= LOCKOUT_MAX_FAILS) {
             const lockedUntil = new Date(Date.now() + LOCKOUT_DURATION_MS).toISOString();
-            setLockout(user.id, fails, lockedUntil);
+            await setLockout(user.id, fails, lockedUntil);
             console.warn(`[AUTH] user_id=${user.id} bloqueado até ${lockedUntil} (${fails} falhas)`);
         } else {
-            setLockout(user.id, fails, null);
+            await setLockout(user.id, fails, null);
         }
         return { error: 'credenciais inválidas' };
     }
 
     // Sucesso: zera contador, atualiza last_login_at
-    markLoginSuccess(user.id);
+    await markLoginSuccess(user.id);
 
     // Rehash se rounds estiver desatualizado
     try {
         const currentRounds = parseInt(user.senha_hash.split('$')[2] || '0', 10);
         if (currentRounds && currentRounds < BCRYPT_REHASH_THRESHOLD) {
             const newHash = await bcrypt.hash(senha, BCRYPT_ROUNDS);
-            updatePasswordHash(user.id, newHash);
+            await updatePasswordHash(user.id, newHash);
             console.log(`[AUTH] user_id=${user.id} rehash bcrypt ${currentRounds} → ${BCRYPT_ROUNDS}`);
         }
     } catch { /* não-crítico */ }
@@ -190,22 +190,22 @@ async function refresh({ refreshToken }) {
         return { error: 'refresh_token ausente' };
     }
     const hash = hashRefreshToken(refreshToken);
-    const row = findRefreshToken(hash);
+    const row = await findRefreshToken(hash);
     if (!row) return { error: 'refresh_token inválido' };
     if (row.revoked_at) return { error: 'refresh_token revogado' };
     if (new Date(row.expires_at) < new Date()) {
-        revokeRefreshTokenById(row.id);
+        await revokeRefreshTokenById(row.id);
         return { error: 'refresh_token expirado' };
     }
 
-    const user = findUserById(row.user_id);
+    const user = await findUserById(row.user_id);
     if (!user) {
-        revokeRefreshTokenById(row.id);
+        await revokeRefreshTokenById(row.id);
         return { error: 'usuário não encontrado' };
     }
 
     // Rotaciona: revoga o usado e emite um novo
-    revokeRefreshTokenById(row.id);
+    await revokeRefreshTokenById(row.id);
     const accessToken = signAccessToken(user);
     const { raw: newRefresh, expiresAt: refreshExpiresAt } = await issueRefreshToken(user.id);
 
@@ -218,21 +218,21 @@ async function refresh({ refreshToken }) {
     };
 }
 
-function logout({ refreshToken, all, userId }) {
+async function logout({ refreshToken, all, userId }) {
     if (all && userId) {
-        revokeAllRefreshForUser(userId);
-        bumpTokenVersion(userId);
+        await revokeAllRefreshForUser(userId);
+        await bumpTokenVersion(userId);
         return { ok: true, all: true };
     }
     if (refreshToken && typeof refreshToken === 'string') {
-        const row = findRefreshToken(hashRefreshToken(refreshToken));
-        if (row && !row.revoked_at) revokeRefreshTokenById(row.id);
+        const row = await findRefreshToken(hashRefreshToken(refreshToken));
+        if (row && !row.revoked_at) await revokeRefreshTokenById(row.id);
     }
     return { ok: true };
 }
 
 async function updateProfile(userId, { nome, sobrenome, senha_atual, nova_senha, confirmarSenha }) {
-    const user = findUserById(userId);
+    const user = await findUserById(userId);
     if (!user) return { error: 'usuário não encontrado' };
 
     // Password change requested
@@ -245,12 +245,12 @@ async function updateProfile(userId, { nome, sobrenome, senha_atual, nova_senha,
         if (nova_senha !== confirmarSenha) return { error: 'senhas não conferem' };
 
         const hash = await bcrypt.hash(nova_senha, BCRYPT_ROUNDS);
-        updatePasswordHash(userId, hash);
-        bumpTokenVersion(userId);
-        revokeAllRefreshForUser(userId);
+        await updatePasswordHash(userId, hash);
+        await bumpTokenVersion(userId);
+        await revokeAllRefreshForUser(userId);
 
         // Issue fresh tokens so the current session stays valid
-        const refreshed = findUserById(userId);
+        const refreshed = await findUserById(userId);
         const newAccessToken = signAccessToken(refreshed);
         const { raw: newRefreshToken } = await issueRefreshToken(userId);
 
@@ -258,10 +258,10 @@ async function updateProfile(userId, { nome, sobrenome, senha_atual, nova_senha,
             const newNome = (nome !== undefined ? nome : user.nome).trim();
             const newSobrenome = (sobrenome !== undefined ? sobrenome : user.sobrenome).trim();
             if (!newNome) return { error: 'nome obrigatório' };
-            updateUserNames(userId, newNome, newSobrenome);
+            await updateUserNames(userId, newNome, newSobrenome);
         }
 
-        const updated = findUserById(userId);
+        const updated = await findUserById(userId);
         return {
             ok: true,
             user: { id: updated.id, nome: updated.nome, sobrenome: updated.sobrenome, email: updated.email },
@@ -275,17 +275,17 @@ async function updateProfile(userId, { nome, sobrenome, senha_atual, nova_senha,
         const newNome = (nome !== undefined ? nome : user.nome).trim();
         const newSobrenome = (sobrenome !== undefined ? sobrenome : user.sobrenome).trim();
         if (!newNome) return { error: 'nome obrigatório' };
-        updateUserNames(userId, newNome, newSobrenome);
+        await updateUserNames(userId, newNome, newSobrenome);
     }
 
-    const updated = findUserById(userId);
+    const updated = await findUserById(userId);
     return {
         ok: true,
         user: { id: updated.id, nome: updated.nome, sobrenome: updated.sobrenome, email: updated.email }
     };
 }
 
-function requireAuth(req, res, next) {
+async function requireAuth(req, res, next) {
     const auth = req.headers.authorization || '';
     let token = auth.startsWith('Bearer ') ? auth.slice(7) : null;
     if (!token && req.query && typeof req.query.access_token === 'string') {
@@ -300,17 +300,22 @@ function requireAuth(req, res, next) {
         return res.status(401).json({ error: 'token inválido ou expirado' });
     }
 
-    const user = findUserById(payload.sub);
-    if (!user) return res.status(401).json({ error: 'usuário não encontrado' });
+    try {
+        const user = await findUserById(payload.sub);
+        if (!user) return res.status(401).json({ error: 'usuário não encontrado' });
 
-    // tokenVersion check — invalida tokens antigos quando a versão é incrementada
-    const tv = typeof payload.tv === 'number' ? payload.tv : 0;
-    if (tv !== (user.token_version || 0)) {
-        return res.status(401).json({ error: 'sessão expirada' });
+        // tokenVersion check — invalida tokens antigos quando a versão é incrementada
+        const tv = typeof payload.tv === 'number' ? payload.tv : 0;
+        if (tv !== (user.token_version || 0)) {
+            return res.status(401).json({ error: 'sessão expirada' });
+        }
+
+        req.user = user;
+        next();
+    } catch (err) {
+        console.error('[AUTH] requireAuth erro:', err.message);
+        return res.status(500).json({ error: 'erro interno' });
     }
-
-    req.user = user;
-    next();
 }
 
 module.exports = {

@@ -3,9 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "main": "server.js",
+  "engines": {
+    "node": ">=20.6.0"
+  },
   "scripts": {
-    "start": "node --env-file=.env --experimental-sqlite server.js",
-    "dev": "node --env-file=.env --experimental-sqlite --watch server.js"
+    "start": "node server.js",
+    "dev": "node --env-file=.env --watch server.js"
   },
   "dependencies": {
     "bcrypt": "^5.1.1",
@@ -13,6 +16,7 @@
     "express-rate-limit": "^8.5.0",
     "firebase-admin": "^12.5.0",
     "helmet": "^8.1.0",
-    "jsonwebtoken": "^9.0.2"
+    "jsonwebtoken": "^9.0.2",
+    "pg": "^8.20.0"
   }
 }

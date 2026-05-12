@@ -23,7 +23,6 @@ const rateLimit = require('express-rate-limit');
 const admin = require('firebase-admin');
 
 const {
-    db,
     listFcmTokensForUser,
     removeBadFcmToken,
     updateUserFcm,
@@ -35,7 +34,8 @@ const {
     listAllowedTools,
     isToolAllowed,
     isRelayAppEnabled,
-    setRelayApp
+    setRelayApp,
+    countDevicesWithFcm
 } = require('./db');
 const auth = require('./auth');
 
@@ -130,8 +130,8 @@ app.use((req, res, next) => {
 });
 
 // Limpa refresh tokens expirados periodicamente
-setInterval(() => {
-    try { purgeExpiredRefreshTokens(); }
+setInterval(async () => {
+    try { await purgeExpiredRefreshTokens(); }
     catch (err) { console.warn('[DB] purge refresh tokens falhou:', err.message); }
 }, 60 * 60 * 1000);
 
@@ -142,23 +142,28 @@ const clients = new Set();
 // Resolve ?token= contra usuarios.hook_token e popula req.hookUser.
 // Fallback: aceita HOOK_TOKEN global por compatibilidade (dev/debug).
 
-function requireHookToken(req, res, next) {
+async function requireHookToken(req, res, next) {
     const provided = req.query.token || req.headers['x-auth-token'];
     if (!provided) return res.status(401).json({ error: 'token ausente' });
 
-    const user = findUserByHookToken(provided);
-    if (user) {
-        req.hookUser = user;
-        return next();
-    }
+    try {
+        const user = await findUserByHookToken(provided);
+        if (user) {
+            req.hookUser = user;
+            return next();
+        }
 
-    if (HOOK_TOKEN && !HOOK_TOKEN.startsWith('troca-este') && provided === HOOK_TOKEN) {
-        console.warn('[HOOK] usando HOOK_TOKEN global — sem usuário associado');
-        req.hookUser = null;
-        return next();
-    }
+        if (HOOK_TOKEN && !HOOK_TOKEN.startsWith('troca-este') && provided === HOOK_TOKEN) {
+            console.warn('[HOOK] usando HOOK_TOKEN global — sem usuário associado');
+            req.hookUser = null;
+            return next();
+        }
 
-    return res.status(401).json({ error: 'token inválido' });
+        return res.status(401).json({ error: 'token inválido' });
+    } catch (err) {
+        console.error('[HOOK_TOKEN] erro:', err.message);
+        return res.status(500).json({ error: 'erro interno' });
+    }
 }
 
 // ---------- Auth: register / login ----------
@@ -198,18 +203,18 @@ app.post('/auth/refresh', refreshLimiter, async (req, res) => {
     }
 });
 
-app.post('/auth/logout', (req, res) => {
+app.post('/auth/logout', async (req, res) => {
     const body = req.body || {};
     // Modo "all": exige JWT pra revogar todos os refresh tokens + bumpar tokenVersion
     if (body.all === true) {
-        return auth.requireAuth(req, res, () => {
-            const result = auth.logout({ all: true, userId: req.user.id });
+        return auth.requireAuth(req, res, async () => {
+            const result = await auth.logout({ all: true, userId: req.user.id });
             console.log(`[AUTH] logout-all user_id=${req.user.id}`);
             res.json(result);
         });
     }
     // Modo padrão: revoga só o refresh token informado (sem JWT necessário)
-    const result = auth.logout({ refreshToken: body.refreshToken });
+    const result = await auth.logout({ refreshToken: body.refreshToken });
     res.json(result);
 });
 
@@ -221,10 +226,10 @@ app.get('/auth/hook-token', auth.requireAuth, (req, res) => {
     res.json({ ok: true, hookToken: req.user.hook_token || null });
 });
 
-app.post('/auth/hook-token', auth.requireAuth, (req, res) => {
+app.post('/auth/hook-token', auth.requireAuth, async (req, res) => {
     const rotate = !!(req.body && req.body.rotate);
     if (rotate || !req.user.hook_token) {
-        const newToken = rotateHookTokenFor(req.user.id);
+        const newToken = await rotateHookTokenFor(req.user.id);
         console.log(`[HOOK_TOKEN] ${rotate ? 'rotacionado' : 'gerado'} pra ${req.user.email}`);
         return res.json({ ok: true, hookToken: newToken, rotated: rotate });
     }
@@ -233,13 +238,13 @@ app.post('/auth/hook-token', auth.requireAuth, (req, res) => {
 
 // ---------- Tools sempre permitidas (autenticado) ----------
 
-app.get('/auth/allowed-tools', auth.requireAuth, (req, res) => {
-    res.json({ ok: true, tools: listAllowedTools(req.user.id) });
+app.get('/auth/allowed-tools', auth.requireAuth, async (req, res) => {
+    res.json({ ok: true, tools: await listAllowedTools(req.user.id) });
 });
 
-app.delete('/auth/allowed-tools/:tool', auth.requireAuth, (req, res) => {
+app.delete('/auth/allowed-tools/:tool', auth.requireAuth, async (req, res) => {
     const tool = decodeURIComponent(req.params.tool);
-    removeAllowedTool(req.user.id, tool);
+    await removeAllowedTool(req.user.id, tool);
     console.log(`[ALLOWED] ${tool} removida para ${req.user.email}`);
     res.json({ ok: true });
 });
@@ -260,7 +265,7 @@ app.put('/auth/profile', auth.requireAuth, async (req, res) => {
 
 // ---------- Atualização de FCM token (autenticado) ----------
 
-app.post('/auth/update-fcm-token', auth.requireAuth, (req, res) => {
+app.post('/auth/update-fcm-token', auth.requireAuth, async (req, res) => {
     const { token, platform } = req.body || {};
     if (!token || typeof token !== 'string') {
         return res.status(400).json({ error: 'token ausente ou inválido' });
@@ -268,7 +273,7 @@ app.post('/auth/update-fcm-token', auth.requireAuth, (req, res) => {
     const current = req.user.fcm_token;
     const changed = current !== token;
     if (changed) {
-        updateUserFcm(req.user.id, token, platform || null);
+        await updateUserFcm(req.user.id, token, platform || null);
         console.log(`[FCM] usuario ${req.user.email}: token ${current ? 'ATUALIZADO' : 'REGISTRADO'} (${platform || '?'})`);
     } else {
         console.log(`[FCM] usuario ${req.user.email}: token igual, mantém`);
@@ -318,7 +323,7 @@ app.post('/claude-pretool', requireHookToken, async (req, res) => {
     const cwd = payload.cwd || null;
 
     // Tool que o usuário marcou como "sempre aprovar" — responde allow direto, sem push.
-    if (req.hookUser && toolName && isToolAllowed(req.hookUser.id, toolName)) {
+    if (req.hookUser && toolName && await isToolAllowed(req.hookUser.id, toolName)) {
         console.log(`[PRETOOL] ${toolName} → sempre permitida (${req.hookUser.email})`);
         return res.json({
             hookSpecificOutput: {
@@ -364,7 +369,7 @@ app.post('/claude-pretool', requireHookToken, async (req, res) => {
 
     // FCM push (filtra pelo usuário dono do hook_token)
     if (firebaseReady && req.hookUser) {
-        const rows = listFcmTokensForUser(req.hookUser.id);
+        const rows = await listFcmTokensForUser(req.hookUser.id);
         console.log(`[PRETOOL] usuário: ${req.hookUser.email} (${rows.length} device${rows.length === 1 ? '' : 's'})`);
         if (rows.length > 0) {
             const cwdShort = cwd ? cwd.split(/[\\/]/).pop() : null;
@@ -401,7 +406,7 @@ app.post('/claude-pretool', requireHookToken, async (req, res) => {
                         const code = r.error?.code;
                         if (code === 'messaging/registration-token-not-registered' ||
                             code === 'messaging/invalid-registration-token') {
-                            removeBadFcmToken(tokens[idx]);
+                            removeBadFcmToken(tokens[idx]).catch(e => console.warn('[FCM] remove bad token falhou:', e.message));
                             console.log(`[FCM] removido token inválido (${code})`);
                         }
                     }
@@ -441,7 +446,7 @@ app.post('/claude-pretool', requireHookToken, async (req, res) => {
 
 // ---------- App decide a permissão ----------
 
-app.post('/decide', auth.requireAuth, (req, res) => {
+app.post('/decide', auth.requireAuth, async (req, res) => {
     const { id, decision, reason, allowAlways } = req.body || {};
     if (!id || typeof id !== 'string') {
         return res.status(400).json({ error: 'id obrigatório' });
@@ -467,7 +472,7 @@ app.post('/decide', auth.requireAuth, (req, res) => {
     };
 
     if (decision === 'approve' && allowAlways && pending.toolName) {
-        addAllowedTool(req.user.id, pending.toolName);
+        await addAllowedTool(req.user.id, pending.toolName);
         console.log(`[DECIDE] ${pending.toolName} adicionada em always-allowed para ${req.user.email}`);
     }
 
@@ -568,7 +573,7 @@ app.post('/claude-stopped', requireHookToken, async (req, res) => {
     let fcmFailed = 0;
     let fcmRegistered = 0;
     if (firebaseReady && req.hookUser) {
-        const rows = listFcmTokensForUser(req.hookUser.id);
+        const rows = await listFcmTokensForUser(req.hookUser.id);
         fcmRegistered = rows.length;
         console.log(`[HOOK] usuário: ${req.hookUser.email} (${rows.length} device${rows.length === 1 ? '' : 's'})`);
         if (rows.length > 0) {
@@ -647,7 +652,7 @@ app.post('/claude-stopped', requireHookToken, async (req, res) => {
                         const code = r.error?.code;
                         if (code === 'messaging/registration-token-not-registered' ||
                             code === 'messaging/invalid-registration-token') {
-                            removeBadFcmToken(tokens[idx]);
+                            removeBadFcmToken(tokens[idx]).catch(e => console.warn('[FCM] remove bad token falhou:', e.message));
                             console.log(`[FCM] removido token inválido do DB (${code})`);
                         } else {
                             console.warn(`[FCM] falha: ${code || 'desconhecido'}`);
@@ -700,19 +705,19 @@ function removeRelayWaiter(userId, waiter) {
 }
 
 // GET /relay/status — retorna estado atual do relay para o usuário
-app.get('/relay/status', auth.requireAuth, (req, res) => {
-    const appEnabled = isRelayAppEnabled(req.user.id);
+app.get('/relay/status', auth.requireAuth, async (req, res) => {
+    const appEnabled = await isRelayAppEnabled(req.user.id);
     const extensionConnected = (relayWaiters.get(req.user.id) || []).length > 0;
     res.json({ ok: true, app_enabled: appEnabled, extension_connected: extensionConnected });
 });
 
 // POST /relay/toggle — app habilita/desabilita relay no lado app
-app.post('/relay/toggle', auth.requireAuth, (req, res) => {
+app.post('/relay/toggle', auth.requireAuth, async (req, res) => {
     const { enabled } = req.body || {};
     if (typeof enabled !== 'boolean') {
         return res.status(400).json({ error: 'enabled deve ser boolean' });
     }
-    setRelayApp(req.user.id, enabled);
+    await setRelayApp(req.user.id, enabled);
     console.log(`[RELAY] app relay ${enabled ? 'ON' : 'OFF'} para ${req.user.email}`);
     const extensionConnected = (relayWaiters.get(req.user.id) || []).length > 0;
     res.json({ ok: true, app_enabled: enabled, extension_connected: extensionConnected });
@@ -772,12 +777,12 @@ app.get('/relay/clients', auth.requireAuth, (req, res) => {
 // POST /relay/prompt — app envia prompt → servidor acorda a extensão.
 // Aceita { text, targetLabel? }. Sem targetLabel: broadcast (legado).
 // Com targetLabel: só waiters com label correspondente; 503 se nenhum bater.
-app.post('/relay/prompt', auth.requireAuth, (req, res) => {
+app.post('/relay/prompt', auth.requireAuth, async (req, res) => {
     const { text, targetLabel } = req.body || {};
     if (!text || typeof text !== 'string' || !text.trim()) {
         return res.status(400).json({ error: 'text obrigatório' });
     }
-    if (!isRelayAppEnabled(req.user.id)) {
+    if (!(await isRelayAppEnabled(req.user.id))) {
         return res.status(403).json({ error: 'relay não habilitado no app' });
     }
     const waiters = relayWaiters.get(req.user.id) || [];
@@ -802,10 +807,10 @@ app.post('/relay/prompt', auth.requireAuth, (req, res) => {
 
 // ---------- Health ----------
 
-app.get('/health', (req, res) => {
-    const totalDevices = db.prepare(
-        `SELECT COUNT(*) AS n FROM usuarios WHERE fcm_token IS NOT NULL AND fcm_token != ''`
-    ).get().n;
+app.get('/health', async (req, res) => {
+    let totalDevices = 0;
+    try { totalDevices = await countDevicesWithFcm(); }
+    catch (err) { console.warn('[HEALTH] countDevicesWithFcm falhou:', err.message); }
     res.json({
         ok: true,
         sseClients: clients.size,

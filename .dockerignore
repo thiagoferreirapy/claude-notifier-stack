@@ -1,0 +1,28 @@
+# Ignora tudo que não precisa entrar na imagem do servidor
+**/node_modules
+**/.git
+**/.gitignore
+**/.env
+**/.env.*
+**/.DS_Store
+**/*.log
+
+# Apps que não fazem parte do servidor
+app/
+vscode-extension/
+
+# Dados locais do SQLite antigo (não usado mais)
+server/data/
+
+# Build outputs e artefatos
+**/out/
+**/dist/
+**/*.vsix
+**/coverage/
+
+# Editor / IDE
+.vscode/
+.idea/
+
+# README pra reduzir contexto
+**/*.md
